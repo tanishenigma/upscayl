@@ -51,6 +51,11 @@ const Home = () => {
 
   const [isLoading, setIsLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<AppTab>("home");
+  // Screens are mounted on first visit and then kept, to save memory.
+  const [visitedTabs, setVisitedTabs] = useState(new Set<AppTab>(["home"]));
+  if (!visitedTabs.has(activeTab)) {
+    setVisitedTabs(new Set(visitedTabs).add(activeTab));
+  }
   const [imagePath, setImagePath] = useState("");
   const [upscaledImagePath, setUpscaledImagePath] = useState("");
   const [dimensions, setDimensions] = useState({
@@ -497,16 +502,18 @@ const Home = () => {
               />
             </div>
             <div className={screenClass("remove-background")}>
-              <RemoveBackground
-                active={activeTab === "remove-background"}
-                incoming={removeBgIncoming}
-                onSendToUpscayl={sendToUpscayl}
-                upscaylBusy={upscaylRunning}
-                onStatusChange={setRemoveBgStatus}
-              />
+              {visitedTabs.has("remove-background") && (
+                <RemoveBackground
+                  active={activeTab === "remove-background"}
+                  incoming={removeBgIncoming}
+                  onSendToUpscayl={sendToUpscayl}
+                  upscaylBusy={upscaylRunning}
+                  onStatusChange={setRemoveBgStatus}
+                />
+              )}
             </div>
             <div className={screenClass("history")}>
-              <History />
+              {visitedTabs.has("history") && <History />}
             </div>
           </div>
         </div>
