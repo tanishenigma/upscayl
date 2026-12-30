@@ -1,0 +1,169 @@
+/// electron/commands/{image,double,batch}-upscayl.ts and get-models-list.ts.
+/// All blocking: run on a forked task, send on `stop` to cancel (STOP).
+namespace core.jobs
+
+pub struct Context {
+    bin: str,
+    models_dir: str,
+    custom_models: Option<str> = Option.None,
+    turn_off_notifications: bool = false,
+    windows: bool = false,
+    metadata: core.metadata.Tool,
+}
+
+pub fn run(ctx: Context, command: core.protocol.Command, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
+    match command {
+        .Upscale { request } => single(ctx, request, events, stop),
+        .DoubleUpscale { request } => double(ctx, request, events, stop),
+        .BatchUpscale { request } => batch(ctx, request, events, stop),
+        .LoadCustomModels { folder } => try {
+            let ids = core.models.scan(folder)?
+            emit(events, .CustomModels { ids })
+        } catch {
+            _ => emit(events, .Error { message: "The selected folder does not contain valid model files. Make sure you select the folder that ONLY contains '.param' and '.bin' files." }),
+        },
+    }
+}
+
+fn emit(events: std.sync.Channel<core.protocol.Event>, move e: core.protocol.Event) {
+    core.engine.emit(events, move e)
+}
+
+fn width_of(r: core.protocol.Request) -> str {
+    if r.use_custom_width { r.custom_width.clone() } else { "" }
+}
+
+fn naming(r: core.protocol.Request) -> core.paths.Naming {
+    core.paths.Naming {
+        model: r.model.clone(),
+        scale: r.scale.clone(),
+        save_as: r.save_as.clone(),
+        custom_width: width_of(r),
+    }
+}
+
+fn options(ctx: Context, r: core.protocol.Request) -> core.args.Options {
+    core.args.Options {
+        models_path: core.paths.models_dir(r.model, ctx.custom_models.clone(), ctx.models_dir),
+        model: r.model.clone(),
+        scale: r.scale.clone(),
+        gpu_id: r.gpu_id.clone(),
+        save_as: r.save_as.clone(),
+        custom_width: width_of(r),
+        tile_size: r.tile_size,
+        compression: r.compression.clone(),
+        tta: r.tta,
+    }
+}
+
+fn notify(ctx: Context, events: std.sync.Channel<core.protocol.Event>, title: str, body: str) {
+    if !ctx.turn_off_notifications {
+        emit(events, .Notify { title: title.clone(), body: body.clone() })
+    }
+}
+
+fn history(events: std.sync.Channel<core.protocol.Event>, kind: str, input: str, output: str, r: core.protocol.Request) {
+    emit(events, .History {
+        kind: kind.clone(),
+        input: input.clone(),
+        output: output.clone(),
+        model: r.model.clone(),
+        scale: r.scale.clone(),
+        save_as: r.save_as.clone(),
+    })
+}
+
+fn metadata(ctx: Context, events: std.sync.Channel<core.protocol.Event>, source: str, output: str)
+    needs { std.sys.Fs, std.sys.Process } {
+    try {
+        core.metadata.copy(ctx.metadata, source, output)?
+    } catch {
+        e => {
+            emit(events, .Log { line: "Error copying metadata: ${e.message}" })
+            emit(events, .MetadataError { message: e.message.clone() })
+        },
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+fn single(ctx: Context, r: core.protocol.Request, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let input = std.path.normalize(r.input)
+    let out_dir = std.path.normalize(r.output_dir)
+    let out = core.paths.output_file(out_dir, input, naming(r))
+    if core.paths.too_long(out) {
+        if ctx.windows {
+            emit(events, .Error { message: "The filename exceeds the maximum path length allowed by Windows. Please shorten the filename or choose a different save location." })
+        } else {
+            emit(events, .Warning { message: "The output filename exceeds 255 characters, which is over the max path length allowed by Windows, though your OS supports it. Please consider shortening the filename next time." })
+        }
+    }
+    if exists(out) && !r.overwrite {
+        emit(events, .Done { output: out.clone() })
+        return
+    }
+    if core.models.is_sd_cpp(r.model) {
+        emit(events, .Error { message: "Upscayl Imagine (sd.cpp) is not ported yet." })
+        return
+    }
+    let args = core.args.single(input, out, options(ctx, r))
+    let o = core.engine.run(ctx.bin, args, .Single, events, stop)
+    if o.failed || o.stopped { return }
+    if r.copy_metadata { metadata(ctx, events, input, out) }
+    emit(events, .Done { output: out.clone() })
+    history(events, "upscayl", input, out, r)
+    notify(ctx, events, "Upscayl", "Image upscayled successfully!")
+}
+
+/// No overwrite check and no long-name notice, as upstream.
+fn double(ctx: Context, r: core.protocol.Request, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let input = std.path.normalize(r.input)
+    let out = core.paths.output_file(std.path.normalize(r.output_dir), input, naming(r))
+    let first = core.engine.run(ctx.bin, core.args.double_first(input, out, options(ctx, r)), .Double, events, stop)
+    if first.failed { notify(ctx, events, "Upscayl Failure", "Failed to upscale image!") }
+    if first.failed || first.stopped || core.engine.stop_requested(stop) { return }
+    let second = core.engine.run(ctx.bin, core.args.double_second(out, options(ctx, r)), .Double, events, stop)
+    if second.failed { notify(ctx, events, "Upscayl Failure", "Failed to upscale image!") }
+    if second.failed || second.stopped { return }
+    if r.copy_metadata { metadata(ctx, events, input, out) }
+    emit(events, .DoubleDone { output: out.clone() })
+    history(events, "double-upscayl", input, out, r)
+    notify(ctx, events, "Upscayled", "Image upscayled successfully!")
+}
+
+/// Upstream's "encountered some errors" notification is unreachable (any error
+/// line also marks the batch failed), so it is not reproduced.
+fn batch(ctx: Context, r: core.protocol.Request, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let input = std.path.normalize(r.input)
+    let folder = core.paths.batch_folder(std.path.normalize(r.output_dir), naming(r))
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+    } catch {
+        e => {
+            emit(events, .Error { message: "$e" })
+            return
+        },
+    }
+    let o = core.engine.run(ctx.bin, core.args.batch(input, folder, options(ctx, r)), .Batch, events, stop)
+    if o.failed || o.stopped { return }
+    if r.copy_metadata {
+        // Matches by identical name, so it misses when the format differs (upstream).
+        try {
+            for e in std.sys.Fs.list(folder)? {
+                let original = "$input/${e.name}"
+                if exists(original) { metadata(ctx, events, original, "$folder/${e.name}") }
+            }
+        } catch {
+            err => emit(events, .Log { line: "Error in batch metadata copy: $err" }),
+        }
+    }
+    emit(events, .BatchDone { folder: folder.clone() })
+    history(events, "batch-upscayl", input, folder, r)
+    notify(ctx, events, "Upscayled", "Images upscayled successfully!")
+}

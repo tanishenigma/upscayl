@@ -1,0 +1,42 @@
+/// translations-atom.ts: the key is the English text; `{name}` is filled after lookup.
+namespace core.i18n
+
+/// Selectable code -> file in renderer/locales (it, ms, th exist but are not offered).
+pub fn locale_file(code: str) -> str {
+    let file = match code {
+        "ptBR" => "pt-br",
+        "caVAL" => "ca-val",
+        "ar" | "en" | "tr" | "ru" | "uk" | "ja" | "zh" | "es" | "fr" | "de" | "vi" | "pt" | "id" | "hu" | "pl" => code,
+        _ => "en",
+    }
+    "$file.json"
+}
+
+pub struct Translator { table: Map<str, str> }
+
+/// An unreadable or invalid file leaves English.
+pub fn load(locales_dir: str, code: str) -> Translator needs { std.sys.Fs } {
+    let table = try {
+        let text = std.sys.Fs.read_text("$locales_dir/${locale_file(code)}")?
+        std.json.decode<Map<str, str>>(text)?
+    } catch {
+        std.sys.IoError { .. } => Map.new<str, str>(),
+        _ => Map.new<str, str>(),
+    }
+    Translator { table }
+}
+
+pub fn Translator.t(t: Translator, english: str) -> str {
+    match t.table.lookup(english) {
+        .Some(v) => v,
+        .None => english.clone(),
+    }
+}
+
+pub fn Translator.tv(t: Translator, english: str, values: Vec<(str, str)>) -> str {
+    let out = t.t(english)
+    for v in values {
+        out = out.replace("{${v.0}}", v.1)
+    }
+    out
+}

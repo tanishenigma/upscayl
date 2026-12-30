@@ -1,0 +1,135 @@
+/// Spawning upscayl-bin, reading stderr, stop. Success is judged by the stderr
+/// text alone: the exit status is ignored, as upstream (upscayl-bin exits 0 on
+/// errors, and a crash that prints neither word still counts as done).
+namespace core.engine
+
+pub enum Pass { Single, Double, Batch }
+
+pub struct Outcome {
+    failed: bool,
+    stopped: bool,
+}
+
+pub fn is_failure(line: str) -> bool { line.contains("Error") || line.contains("failed") }
+
+/// What the UI shows for a progress chunk (home.tsx).
+pub enum Stage {
+    Percent { text: str },
+    Converting,
+    Successful,
+    Other,
+}
+
+pub fn stage(line: str) -> Stage {
+    if line.len() > 0 && line.len() < 10 { .Percent { text: line.clone() } }
+    else if line.contains("converting") { .Converting }
+    else if line.contains("Successful") { .Successful }
+    else { .Other }
+}
+
+/// Error text classes (home.tsx), checked in this order. `read`/`write` are bare
+/// substrings and misfire easily; kept.
+pub enum ErrorClass { InvalidGpu, ReadWrite, TileSize, Uncaught, Unclassified }
+
+pub fn classify_error(text: str) -> ErrorClass {
+    if text.contains("Invalid GPU") { .InvalidGpu }
+    else if text.contains("write") || text.contains("read") { .ReadWrite }
+    else if text.contains("tile size") { .TileSize }
+    else if text.contains("uncaughtException") { .Uncaught }
+    else { .Unclassified }
+}
+
+/// True once a message has arrived; `stop` is only ever signalled once.
+pub fn stop_requested(stop: std.sync.Channel<bool>) -> bool { stop.try_recv() is .Ok(_) }
+
+pub fn emit(events: std.sync.Channel<core.protocol.Event>, move e: core.protocol.Event) {
+    let _ = events.try_send(move e)
+}
+
+/// Runs to the end of the child. Blocking: call from a forked task.
+pub fn run(bin: str, args: Vec<str>, pass: Pass, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>) -> Outcome
+    needs { std.sys.Process } {
+    let out = Outcome { failed: false, stopped: false }
+    emit(events, .Log { line: "Upscayl Command: ${std.text.join(args.clone(), " ")}" })
+    try {
+        drive(bin, args, pass, events, stop, mut out)?
+    } catch {
+        e => {
+            out.failed = true
+            emit(events, .Error { message: failure_message(pass, "$e") })
+        },
+    }
+    out
+}
+
+fn failure_message(pass: Pass, data: str) -> str {
+    match pass {
+        .Single => data.clone(),
+        .Double => "Error upscaling image. Error: $data",
+        .Batch => "Error upscaling images! $data",
+    }
+}
+
+fn drive(bin: str, args: Vec<str>, pass: Pass, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>, mut out: Outcome)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pid = child.pid().to_u64()
+
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        if !out.stopped && stop_requested(stop) {
+            kill(pid)
+            out.stopped = true
+        }
+        chunk.clear()
+        let n = try {
+            child.read_stderr_within(mut chunk, 50_000_000)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            e => {
+                child.abort()
+                fail e
+            },
+        }
+        if n == 0 { break }
+        for b in chunk.view_of() {
+            if b == 10u8 || b == 13u8 {
+                line(mut pending, pass, pid, events, mut out)
+            } else {
+                pending.push_byte(b)
+            }
+        }
+    }
+    line(mut pending, pass, pid, events, mut out)
+    let status = child.wait()?
+    emit(events, .Log { line: "upscayl-bin $status" })
+}
+
+/// SIGTERM, what Node's ChildProcess.kill() sends.
+fn kill(pid: u64) needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 15)? } catch { _ => {} }
+}
+
+fn line(mut pending: std.bytes.Bytes, pass: Pass, pid: u64, events: std.sync.Channel<core.protocol.Event>, mut out: Outcome)
+    needs { std.sys.Process } {
+    if pending.is_empty() { return }
+    let text = try { pending.to_str()? } catch { _ => "(non-utf8 stderr line)" }
+    pending.clear()
+    emit(events, .Log { line: text.clone() })
+    emit(events, .Progress { line: text.clone() })
+    if is_failure(text) {
+        if !out.failed {
+            out.failed = true
+            kill(pid)
+            emit(events, .Error { message: failure_message(pass, text) })
+        }
+    } else if text.contains("Resizing") {
+        emit(events, .Finishing)
+    }
+}

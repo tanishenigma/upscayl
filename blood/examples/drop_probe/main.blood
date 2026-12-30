@@ -1,0 +1,57 @@
+namespace app
+
+/// Opens a window and prints every file-drag event. usage: drop_probe [SECONDS]
+@derive(Copy, Eq) pub enum Msg { Ignore }
+@derive(Copy) pub struct State { n: u32 }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let zone = v.style(ui.Style { bg: .Some(ui.Theme.dark().accent) })
+    v.col("root", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.rect("zone", ui.Box { w: .Fill, h: .Fill, style: zone })
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move cmds }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.DropHost } { run() }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, ui.DropHost } {
+    let args = std.os.args()
+    let secs = if args.len() > 0u64 { (std.num.parse_f64(args[0u64]) ?? 60.0).to_u64() } else { 60u64 }
+    let sh = ui.Window.open(480.0, 320.0, "blood drop probe", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { std.sys.Stdio.eprintln("window open failed"); return 2u8 }
+    let app = State { n: 0u32 }
+    let w = ui.Scene.open<Msg>(64, 480.0, 320.0)
+    let text = ui.OutlineText { advance: 8.5 }
+    w.input_with(mut app, .Tick { now_ns: 500000000u64 }, draw, on)
+    let kind = w.step_with(app, mut sh, text, draw)
+    let _ = sh.present(mut w, kind, w.wants_frame())
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    std.sys.Stdio.eprintln("ready")
+    let end = ui.WindowHost.now_ns() + secs * 1000000000u64
+    let open = true
+    while open && ui.WindowHost.now_ns() < end {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_inputs_with(12u64, mut into, mut w, mut app, text, draw, on)
+        }
+        if open {
+            while sh.file_drag() is .Some(d) {
+                match move d {
+                    .Enter => std.sys.Stdio.eprintln("drag enter")
+                    .Leave => std.sys.Stdio.eprintln("drag leave")
+                    .Drop { paths } => {
+                        std.sys.Stdio.eprintln("drop ${paths.len()}")
+                        for i in 0..paths.len() { std.sys.Stdio.eprintln("path [${paths[i]}]") }
+                    }
+                }
+            }
+            let k = w.step_with(app, mut sh, text, draw)
+            if !(k is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, k, w.wants_frame()) }
+        }
+    }
+    sh.close()
+    0u8
+}

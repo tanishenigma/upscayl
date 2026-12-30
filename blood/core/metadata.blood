@@ -1,0 +1,62 @@
+/// electron/utils/copy-metadata.ts, with the system exiftool instead of the vendored one.
+namespace core.metadata
+
+pub struct MetadataError { message: str }
+
+pub struct Tool {
+    exiftool: str = "exiftool",
+    /// `$XDG_CACHE_HOME/upscayl/metadata`
+    temp_root: str,
+}
+
+pub fn copy(t: Tool, source: str, output: str) needs { std.sys.Fs, std.sys.Process } fails { MetadataError } {
+    // exiftool reads `%d`, `%f`... in a -tagsFromFile name as format codes.
+    if !source.contains("%") {
+        write_tags(t, source, output)?
+        return
+    }
+    let dir = temp_dir(t.temp_root)?
+    defer remove_quiet(dir)
+    let safe = "$dir/source${core.paths.extension(source)}"
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(safe))?
+        true
+    } catch { _ => false }
+    if !linked {
+        try { let _ = std.sys.Fs.copy_file(source, safe)? } catch { e => fail MetadataError { message: "$e" } }
+    }
+    write_tags(t, safe, output)?
+}
+
+fn temp_dir(root: str) -> str needs { std.sys.Fs } fails { MetadataError } {
+    try {
+        std.sys.Fs.make_dir_all(root)?
+    } catch { e => fail MetadataError { message: "$e" } }
+    for i in 0u64..1000u64 {
+        let dir = "$root/run-$i"
+        let made = try {
+            std.sys.Fs.create_dir(dir)?
+            true
+        } catch { _ => false }
+        if made { return dir }
+    }
+    fail MetadataError { message: "no free temp folder in $root" }
+}
+
+fn remove_quiet(dir: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+}
+
+fn write_tags(t: Tool, source: str, output: str) needs { std.sys.Process } fails { MetadataError } {
+    let cmd = std.sys.command(t.exiftool)
+    std.sys.arg(mut cmd, "-overwrite_original_in_place")
+    std.sys.arg(mut cmd, "-tagsFromFile")
+    std.sys.arg(mut cmd, source)
+    std.sys.arg(mut cmd, output)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail MetadataError { message: "${t.exiftool}: $kind" },
+        std.sys.Nonzero { .. } => fail MetadataError { message: "${t.exiftool} exited with an error" },
+    }
+}

@@ -1,0 +1,46 @@
+/// Replaces electron-commands.ts string channels.
+namespace core.protocol
+
+/// Fields of the upscale payloads. `noImageProcessing` is unused upstream and dropped;
+/// `keepModelMinutes` arrives with sd.cpp.
+pub struct Request {
+    /// Image file, or the folder for a batch.
+    input: str,
+    output_dir: str,
+    model: str = "upscayl-standard-4x",
+    scale: str = "4",
+    gpu_id: str = "",
+    save_as: str = "png",
+    overwrite: bool = false,
+    compression: str = "0",
+    custom_width: str = "",
+    use_custom_width: bool = false,
+    tile_size: u64 = 0,
+    tta: bool = false,
+    copy_metadata: bool = false,
+}
+
+pub enum Command {
+    Upscale { request: Request },
+    DoubleUpscale { request: Request },
+    BatchUpscale { request: Request },
+    LoadCustomModels { folder: str },
+}
+
+pub enum Event {
+    /// Raw engine stderr line (UPSCAYL_PROGRESS / DOUBLE_ / FOLDER_).
+    Progress { line: str },
+    /// SCALING_AND_CONVERTING
+    Finishing,
+    Warning { message: str },
+    Error { message: str },
+    MetadataError { message: str },
+    Done { output: str },
+    DoubleDone { output: str },
+    BatchDone { folder: str },
+    CustomModels { ids: Vec<str> },
+    Notify { title: str, body: str },
+    /// The history module (group 5) stores these.
+    History { kind: str, input: str, output: str, model: str, scale: str, save_as: str },
+    Log { line: str },
+}

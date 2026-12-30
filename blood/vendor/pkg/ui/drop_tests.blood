@@ -1,0 +1,36 @@
+namespace ui
+
+priv fn parse_str(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    ui.parse_uri_list(b.view_of())
+}
+
+test "uri list: plain, escaped, crlf, comments, several" {
+    let p = parse_str("# comment\r\nfile:///tmp/a.png\r\nfile://localhost/tmp/My%20Pics/%C3%A9%23.jpg\r\nfile:/x\r\n")
+    assert p.len() == 3u64
+    assert p[0u64] == "/tmp/a.png"
+    assert p[1u64] == "/tmp/My Pics/é#.jpg"
+    assert p[2u64] == "/x"
+}
+
+test "uri list: bare newlines, no trailing newline, scheme case, query and fragment" {
+    let p = parse_str("FILE:///a\nfile:///b?x=1\nfile:///c#frag")
+    assert p.len() == 3u64
+    assert p[0u64] == "/a" && p[1u64] == "/b" && p[2u64] == "/c"
+}
+
+test "uri list: rejected entries" {
+    let p = parse_str("http://example.com/a\nfile://server/share/a\nfile:///bad%zz\nfile:///cut%2\nfile:///nul%00x\nfile:///latin1%E9\nfile:relative\nfile://\n\n")
+    assert p.len() == 0u64
+    assert parse_str("").len() == 0u64
+}
+
+test "file drag records" {
+    let e = std.bytes.of_str("E")
+    assert ui.decode_file_drag(e.view_of()) is .Some(.Enter)
+    let l = std.bytes.of_str("L")
+    assert ui.decode_file_drag(l.view_of()) is .Some(.Leave)
+    let d = std.bytes.of_str("Dfile:///z\r\n")
+    let .Some(.Drop { paths }) = ui.decode_file_drag(d.view_of()) else { assert false; return }
+    assert paths.len() == 1u64 && paths[0u64] == "/z"
+}

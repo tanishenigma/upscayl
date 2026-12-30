@@ -1,0 +1,147 @@
+namespace core.jobs_tests
+
+/// A 32x32 gradient PNG.
+const TINY_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAYFBMVEX/AAD3AAjvABDmABneACHWACnOADHFADq9AEK1AEqtAFKlAFqcAGOUAGuMAHOEAHt7AIRzAIxrAJRjAJxaAKVSAK1KALVCAL06AMUxAM4pANYhAN4ZAOYQAO8IAPcAAP9ytcCjAAAAS0lEQVQ4y4XBBQHAAACAMO7u7v1bPgIbmEAQCiJBLEgEqSAT5IJCUAoqQS1oBK2gE/SCQTAKJsEsWASrYBPsgkNwCi7BLXgEr+ATP/P9PgHopLSfAAAAAElFTkSuQmCC"
+
+fn script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+fn context(bin: str, root: str) -> core.jobs.Context {
+    core.jobs.Context {
+        bin: bin.clone(),
+        models_dir: "/nonexistent",
+        metadata: core.metadata.Tool { exiftool: "$root/exiftool", temp_root: "$root/cache" },
+    }
+}
+
+/// Runs a command to the end and returns one tag per event, progress and logs left out.
+fn tags(ctx: core.jobs.Context, command: core.protocol.Command, stop_first: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let events = std.sync.Channel<core.protocol.Event>.new(0)
+    let stop = std.sync.Channel<bool>.new(1)
+    if stop_first { let _ = stop.try_send(true) }
+    core.jobs.run(ctx, command, events, stop)
+    let seen: Vec<str> = Vec.new()
+    while true {
+        let next = events.try_recv()
+        match move next {
+            .Ok(.Progress { line }) => {},
+            .Ok(.Log { line }) => {},
+            .Ok(.Finishing) => seen.push("finishing"),
+            .Ok(.Warning { .. }) => seen.push("warning"),
+            .Ok(.Error { message }) => seen.push("error:$message"),
+            .Ok(.MetadataError { .. }) => seen.push("metadata-error"),
+            .Ok(.Done { .. }) => seen.push("done"),
+            .Ok(.DoubleDone { .. }) => seen.push("double-done"),
+            .Ok(.BatchDone { .. }) => seen.push("batch-done"),
+            .Ok(.CustomModels { ids }) => seen.push("models:${ids.len()}"),
+            .Ok(.Notify { title, body }) => seen.push("notify:$title"),
+            .Ok(.History { kind, .. }) => seen.push("history:$kind"),
+            .Err(_) => break,
+        }
+    }
+    events.close_drain { move _ => {} }
+    stop.close_drain { move _ => {} }
+    std.text.join(seen, ",")
+}
+
+fn request(input: str, out: str) -> core.protocol.Request {
+    core.protocol.Request { input: input.clone(), output_dir: out.clone() }
+}
+
+test "success, skip, failure with exit 0, stop, double and batch against a fake engine" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("core-jobs")?
+    defer t.close()?
+    let root: str = t.path().clone()
+    script("$root/ok", "echo Resizing >&2; echo 100.00% >&2")?
+    script("$root/bad", "echo 'Error: Couldnt read the image' >&2; exit 0")?
+    script("$root/slow", "exec sleep 20")?
+    script("$root/exiftool", "printf '%s\\n' \"$$@\" >> $root/exif.log")?
+    std.sys.write_text("$root/a.png", "x")?
+
+    let ok = context("$root/ok", root)
+    let up = core.protocol.Command.Upscale { request: request("$root/a.png", root) }
+    assert tags(ok, up, false) == "finishing,done,history:upscayl,notify:Upscayl"
+
+    std.sys.write_text("$root/a_upscayl_4x_upscayl-standard-4x.png", "old")?
+    assert tags(ok, up, false) == "done"
+
+    let again = request("$root/a.png", root)
+    again.overwrite = true
+    let bad = context("$root/bad", root)
+    assert tags(bad, .Upscale { request: again.clone() }, false) == "error:Error: Couldnt read the image"
+    assert tags(context("$root/slow", root), .Upscale { request: again.clone() }, true) == ""
+    assert tags(context("$root/missing", root), .Upscale { request: again.clone() }, false).starts_with("error:")
+
+    assert tags(ok, .DoubleUpscale { request: again.clone() }, false) == "finishing,finishing,double-done,history:double-upscayl,notify:Upscayled"
+    assert tags(bad, .DoubleUpscale { request: again.clone() }, false) == "error:Error upscaling image. Error: Error: Couldnt read the image,notify:Upscayl Failure"
+
+    std.sys.Fs.create_dir("$root/in")?
+    let batch = request("$root/in", root)
+    assert tags(ok, .BatchUpscale { request: batch.clone() }, false) == "finishing,batch-done,history:batch-upscayl,notify:Upscayled"
+    assert std.sys.Fs.exists("$root/upscayl_png_upscayl-standard-4x_4x")?
+    assert tags(bad, .BatchUpscale { request: batch.clone() }, false) == "error:Error upscaling images! Error: Couldnt read the image"
+
+    // A `%` in the source name goes through a safely named temporary copy.
+    std.sys.write_text("$root/b%d.png", "x")?
+    let meta = request("$root/b%d.png", root)
+    meta.copy_metadata = true
+    assert tags(ok, .Upscale { request: meta }, false) == "finishing,done,history:upscayl,notify:Upscayl"
+    let log = std.sys.Fs.read_text("$root/exif.log")?
+    assert log.contains("-overwrite_original_in_place\n-tagsFromFile\n$root/cache/run-0/source.png\n")
+    assert std.sys.Fs.list("$root/cache")?.len() == 0
+
+    // A missing exiftool is reported and the job still succeeds.
+    std.sys.Fs.remove("$root/exiftool")?
+    let noexif = request("$root/a.png", root)
+    noexif.copy_metadata = true
+    noexif.overwrite = true
+    assert tags(ok, .Upscale { request: noexif }, false) == "finishing,metadata-error,done,history:upscayl,notify:Upscayl"
+    }
+}
+
+fn png_size(bytes: [u8]) -> (u64, u64) {
+    let at = 16u64
+    let w = 0u64
+    let h = 0u64
+    for i in 0u64..4u64 {
+        w = w * 256 + bytes[at + i].to_u64()
+        h = h * 256 + bytes[at + 4 + i].to_u64()
+    }
+    (w, h)
+}
+
+@timeout(ms: 180000)
+test "real upscale with the bundled engine" {
+    provide { std.sys.Host } {
+    let repo = ""
+    for root in ["../..", "..", "."] {
+        if repo.is_empty() && std.sys.Fs.exists("$root/resources/linux/bin/upscayl-bin")? {
+            repo = std.sys.Fs.resolve(root)?
+        }
+    }
+    assert !repo.is_empty()
+    let t = std.r#test.TempDir.with_prefix("core-real")?
+    defer t.close()?
+    let root: str = t.path().clone()
+    let input = "$root/tiny.png"
+    std.sys.Fs.write(input, std.enc.base64_decode_vec(std.bytes.of_str(TINY_PNG), .Standard)?)?
+    let res = core.paths.dev_resources(repo, "linux")
+    let ctx = core.jobs.Context {
+        bin: res.bin.clone(),
+        models_dir: res.models.clone(),
+        metadata: core.metadata.Tool { temp_root: "$root/cache" },
+    }
+    let got = tags(ctx, .Upscale { request: request(input, root) }, false)
+    std.sys.Stdio.eprintln(got)
+    assert got.contains("done,history:upscayl")
+    let out = std.sys.Fs.read("$root/tiny_upscayl_4x_upscayl-standard-4x.png")?
+    assert png_size(out.view_of()) == (128, 128)
+    }
+}

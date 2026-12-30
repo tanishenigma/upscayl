@@ -1,0 +1,91 @@
+/// common/models-list.ts, common/check-model-scale.ts, electron/utils/get-models.ts
+namespace core.models
+
+pub const DEFAULT_MODEL: str = "upscayl-standard-4x"
+pub const IMPORTED_DESCRIPTION: str = "Imported custom model"
+pub const CUSTOM_MODELS_LINK: str = "https://github.com/upscayl/custom-models"
+
+pub struct Model {
+    id: str,
+    name: str,
+    description: str,
+}
+
+fn model(id: str, name: str, description: str) -> Model {
+    Model { id: id.clone(), name: name.clone(), description: description.clone() }
+}
+
+pub fn built_in() -> Vec<Model> {
+    let v: Vec<Model> = Vec.new()
+    v.push(model("upscayl-standard-4x", "Upscayl Standard", "Suitable for most images."))
+    v.push(model("upscayl-lite-4x", "Upscayl Lite", "Suitable for most images. High-speed upscaling with minimal quality loss."))
+    v.push(model("high-fidelity-4x", "High Fidelity", "For all kinds of images with a focus on realistic details and smooth textures."))
+    v.push(model("remacri-4x", "Remacri (Non-Commercial)", "For natural images. Added sharpness and detail. No commercial use."))
+    v.push(model("ultramix-balanced-4x", "Ultramix (Non-Commercial)", "For natural images with a balance of sharpness and detail."))
+    v.push(model("ultrasharp-4x", "Ultrasharp (Non-Commercial)", "For natural images with a focus on sharpness."))
+    v.push(model("digital-art-4x", "Digital Art", "For digital art and illustrations."))
+    v.push(model("upscayl-imagine-4x", "Upscayl Imagine", "Latest model with advanced detail restoration but may be slower than other models and requires stronger hardware."))
+    v
+}
+
+/// Cloud-only entries reuse the built-in names for the first three.
+pub fn cloud() -> Vec<Model> {
+    let v: Vec<Model> = Vec.new()
+    v.push(model("upscayl-standard-4x", "Upscayl Standard", "Standard AI model, works well for most images."))
+    v.push(model("upscayl-lite-4x", "Upscayl Lite", "High speed upscaling with minimal quality loss, works well for most images."))
+    v.push(model("digital-art-4x", "Digital Art", "For digital art and illustrations."))
+    v.push(model("digital-art-plus-4x", "Real Resolution", "For all types of images, enhances details while giving the image more natural, soft look."))
+    v.push(model("quick-clear-4x", "Quick Clear", "High speed upscaling with minimal quality loss. For all types of images."))
+    v.push(model("crystal-plus-4x", "Crystal Plus", "For cleaner natural images. Removes artifacts and noise."))
+    v.push(model("clear-boost-4x", "Clear Boost", "For compressed images, enhances details and reduces artifacts."))
+    v.push(model("natural-max-4x", "Natural Max", "For compressed, low-resolution images and textures."))
+    v.push(model("natural-plus-4x", "Natural Plus", "For compressed, low-resolution images and textures with a softer look."))
+    v.push(model("nature-boost-4x", "Nature Boost", "For nature images."))
+    v.push(model("pure-boost-4x", "Pure Boost", "Standard upscaling for generic photos."))
+    v.push(model("texture-boost-4x", "Texture Boost", "For textures and patterns. Enhances details and sharpness."))
+    v
+}
+
+pub fn is_built_in(id: str) -> bool {
+    for m in built_in() {
+        if m.id == id { return true }
+    }
+    false
+}
+
+pub fn is_sd_cpp(id: str) -> bool { id == "upscayl-imagine-4x" }
+
+/// The model's native scale, read from its name.
+pub fn scale_of(id: str) -> str {
+    let name = std.text.ascii_lower_str(id)
+    if name.contains("x2") || name.contains("2x") { "2" }
+    else if name.contains("x3") || name.contains("3x") { "3" }
+    else { "4" }
+}
+
+pub enum ModelsError {
+    InvalidFolder,
+    /// The picker also requires the folder to be called `models`.
+    NotNamedModels,
+}
+
+/// Picker rule (custom-models-select.ts). Upstream saves the path even when this
+/// fails, and the startup reload does not apply it.
+pub fn is_models_folder(path: str) -> bool {
+    path.ends_with("/models") || path.ends_with("/models/")
+}
+
+/// Stems of `.param`/`.bin` files (only all-lower or all-upper extensions, as upstream).
+pub fn scan(folder: str) -> Vec<str> needs { std.sys.Fs } fails { ModelsError } {
+    let entries = try { std.sys.Fs.list(folder)? } catch { _ => fail .InvalidFolder }
+    let found: Vec<str> = Vec.new()
+    for e in entries {
+        let n: str = e.name.clone()
+        if n.ends_with(".param") || n.ends_with(".PARAM") || n.ends_with(".bin") || n.ends_with(".BIN") {
+            let stem = core.paths.strip_extension(n)
+            if !found.contains(stem) { found.push(stem) }
+        }
+    }
+    if found.is_empty() { fail .InvalidFolder }
+    found
+}

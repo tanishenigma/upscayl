@@ -1,0 +1,105 @@
+/// Output names, path helpers, resource and XDG locations.
+namespace core.paths
+
+/// common/get-file-name.ts: the separator is `/` when the path has one, else `\`.
+pub fn file_name(path: str) -> str {
+    let parts = path.split(separator(path))
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// common/get-directory-from-path.ts
+pub fn directory(path: str) -> str {
+    let sep = separator(path)
+    let parts = path.split(sep)
+    let _ = try { parts.pop()? } catch { _ => "" }
+    std.text.join(parts, sep)
+}
+
+fn separator(path: str) -> str { if path.contains("/") { "/" } else { "\\" } }
+
+/// Node's `path.parse(name).name`: a leading dot is not an extension.
+pub fn strip_extension(name: str) -> str {
+    let i = name.len()
+    while i > 1 {
+        i = i - 1
+        if name.byte(i) == 46u8 { return name[0..i].clone() }
+    }
+    name.clone()
+}
+
+pub fn extension(path: str) -> str {
+    let n = file_name(path)
+    let stem = strip_extension(n)
+    n[stem.len()..n.len()].clone()
+}
+
+/// `_upscayl_4x_model` or `_upscayl_800px_model`.
+pub struct Naming {
+    model: str,
+    scale: str,
+    save_as: str,
+    custom_width: str = "",
+}
+
+fn size_tag(n: Naming) -> str {
+    if n.custom_width.is_empty() { "${n.scale}x" } else { "${n.custom_width}px" }
+}
+
+/// Single and double output file.
+pub fn output_file(out_dir: str, image: str, n: Naming) -> str {
+    let stem = strip_extension(file_name(image))
+    "$out_dir/${stem}_upscayl_${size_tag(n)}_${n.model}.${n.save_as}"
+}
+
+pub fn batch_folder(out_dir: str, n: Naming) -> str {
+    "$out_dir/upscayl_${n.save_as}_${n.model}_${size_tag(n)}"
+}
+
+pub fn cloud_output_name(image: str, n: Naming) -> str {
+    "${strip_extension(file_name(image))}_upscayl_cloud_${n.scale}x_${n.model}.${n.save_as}"
+}
+
+/// Length as JavaScript counts it (UTF-16 units); 255 and over triggers a notice.
+pub fn too_long(path: str) -> bool {
+    let units = 0u64
+    for c in path.chars() {
+        let u: u32 = c
+        units = units + (if u >= 65536u32 { 2u64 } else { 1u64 })
+    }
+    units >= 255
+}
+
+pub struct Resources {
+    bin: str,
+    models: str,
+}
+
+/// get-resource-paths.ts. Dev: `<root>/resources/<os>/bin`; packaged: `<res>/bin`.
+pub fn dev_resources(repo_root: str, os: str) -> Resources {
+    Resources { bin: "$repo_root/resources/$os/bin/upscayl-bin", models: "$repo_root/resources/models" }
+}
+
+pub fn packaged_resources(resources: str) -> Resources {
+    Resources { bin: "$resources/bin/upscayl-bin", models: "$resources/models" }
+}
+
+/// Custom folder for non built-in ids, else the bundled one.
+pub fn models_dir(model: str, custom: Option<str>, bundled: str) -> str {
+    if core.models.is_built_in(model) { return bundled.clone() }
+    match custom {
+        .Some(c) => c.clone(),
+        .None => bundled.clone(),
+    }
+}
+
+/// XDG base directory; relative values are ignored, as the spec says.
+pub fn xdg(var: Option<str>, home: str, fallback: str) -> str {
+    if var is .Some(v) && v.starts_with("/") { return v.clone() }
+    "$home/$fallback"
+}
+
+/// This fork's own settings, apart from the Electron app's `~/.config/Upscayl`.
+pub fn settings_file(config_home: str) -> str { "$config_home/upscayl-blood/settings.json" }
+
+/// Same cache folder as upstream (temporary metadata copies).
+pub fn metadata_temp_root(cache_home: str) -> str { "$cache_home/upscayl/metadata" }

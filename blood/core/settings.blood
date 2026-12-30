@@ -1,0 +1,78 @@
+/// Typed store for what upstream keeps in localStorage and electron-settings.
+/// JSON keys are the upstream names. `autoUpdate` and `enableContribution` are
+/// left out on purpose: this fork has no updater and no analytics. Existing
+/// Chromium localStorage is not imported.
+namespace core.settings
+
+@derive(std.Json)
+pub struct Stats {
+    totalUpscayls: u64 = 0,
+    doubleUpscayls: u64 = 0,
+    batchUpscayls: u64 = 0,
+    imageUpscayls: u64 = 0,
+    averageUpscaylTime: f64 = 0.0,
+    lastUpscaylDuration: u64 = 0,
+    lastUsedAt: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Settings {
+    language: str = "en",
+    sidenavExpanded: bool = false,
+    /// None follows the OS reduced-motion preference.
+    reduceAnimations: Option<bool> = Option.None,
+    theme: str = "upscayl",
+    themeMode: str = "",
+    gpuId: str = "",
+    tileSize: Option<u64> = Option.None,
+    ttaMode: bool = false,
+    keepModelMinutes: u64 = 5,
+    customModelsPath: Option<str> = Option.None,
+    saveImageAs: str = "png",
+    copyMetadata: bool = false,
+    scale: str = "4",
+    useCustomWidth: bool = false,
+    customWidth: u64 = 0,
+    compression: u64 = 0,
+    rememberOutputFolder: bool = false,
+    savedOutputPath: Option<str> = Option.None,
+    historyFolder: Option<str> = Option.None,
+    overwrite: bool = false,
+    turnOffNotifications: bool = false,
+    doubleUpscayl: bool = false,
+    selectedModelId: str = "upscayl-standard-4x",
+    lensSize: u64 = 100,
+    dialogSizes: Map<str, Vec<u64>> = Map.new(),
+    removeBackgroundRecentColors: Vec<str> = Vec.new(),
+    userStats: Stats = Stats {},
+    showOnboarding: bool = true,
+    lastImagePath: str = "",
+    lastSavedBatchUpscaylFolderPath: str = "",
+}
+
+/// Missing, unreadable or invalid files give the defaults.
+pub fn load(path: str) -> Settings needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.json.decode<Settings>(text)?
+    } catch {
+        std.sys.IoError { .. } => Settings {},
+        _ => Settings {},
+    }
+}
+
+pub fn save(path: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if try { std.path.parent(path)? } catch { _ => "" } != "" {
+        std.sys.Fs.make_dir_all(core.paths.directory(path))?
+    }
+    let text = std.json.encode(s)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Running average, updated when a job finishes (home.tsx).
+pub fn finished(mut s: Stats, now_ms: u64) {
+    let took = if now_ms > s.lastUsedAt { now_ms - s.lastUsedAt } else { 0u64 }
+    let total = s.totalUpscayls.to_f64()
+    s.lastUpscaylDuration = took
+    s.averageUpscaylTime = (s.averageUpscaylTime * total + took.to_f64()) / (total + 1.0)
+}

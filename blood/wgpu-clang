@@ -1,0 +1,4 @@
+#!/bin/sh
+# clang with a non-system wgpu-native (no sudo). From pkg/ui's README, using -isystem.
+prefix="${WGPU_PREFIX:-$HOME/.local/opt/wgpu-native-29.0.1.1}"
+exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

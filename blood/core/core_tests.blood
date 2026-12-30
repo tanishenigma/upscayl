@@ -1,0 +1,126 @@
+namespace core.tests
+
+@derive(std.Json)
+struct Case {
+    model: str,
+    scale: str,
+    gpuId: str,
+    saveAs: str,
+    width: str,
+    tile: u64,
+    compression: str,
+    tta: bool,
+    single: Vec<str>,
+    first: Vec<str>,
+    second: Vec<str>,
+    batch: Vec<str>,
+}
+
+fn same(a: Vec<str>, b: Vec<str>) -> bool { std.text.join(a.clone(), "|") == std.text.join(b.clone(), "|") }
+
+/// Package folder, whether tests start there or higher up.
+fn repo_root() -> str needs { std.sys.Fs } {
+    for root in ["../..", "..", "."] {
+        let found = try { std.sys.Fs.exists("$root/resources/linux/bin/upscayl-bin")? } catch { _ => false }
+        if found { return std.sys.Fs.resolve(root) catch { _ => root.clone() } }
+    }
+    "../.."
+}
+
+test "argv equals get-arguments.ts" {
+    provide { std.sys.Host } {
+    let text = std.sys.Fs.read_text("${repo_root()}/blood/core/testdata/args_fixture.json")?
+    let cases = std.json.decode<Vec<Case>>(text)?
+    assert cases.len() == 5
+    for c in cases {
+        let o = core.args.Options {
+            models_path: "/res/models", model: c.model.clone(), scale: c.scale.clone(), gpu_id: c.gpuId.clone(),
+            save_as: c.saveAs.clone(), custom_width: c.width.clone(), tile_size: c.tile,
+            compression: c.compression.clone(), tta: c.tta,
+        }
+        assert same(core.args.single("/in dir/a%b.png", "/out/o.png", o), c.single)
+        assert same(core.args.double_first("/in dir/a%b.png", "/out/o.png", o), c.first)
+        assert same(core.args.double_second("/out/o.png", o), c.second)
+        assert same(core.args.batch("/in dir", "/out", o), c.batch)
+    }
+    }
+}
+
+test "models and names" {
+    provide { std.sys.Host } {
+    assert core.models.built_in().len() == 8
+    assert core.models.cloud().len() == 12
+    assert core.models.scale_of("Foo-X2") == "2"
+    assert core.models.scale_of("3x-foo") == "3"
+    assert core.models.scale_of("remacri-4x") == "4"
+    assert core.paths.strip_extension("a.b.png") == "a.b"
+    assert core.paths.strip_extension(".hidden") == ".hidden"
+    assert core.paths.directory("/a/b/c.png") == "/a/b"
+    assert core.paths.directory("c:\\x\\c.png") == "c:\\x"
+    let n = core.paths.Naming { model: "m", scale: "4", save_as: "png" }
+    assert core.paths.output_file("/o", "/i/cat.v2.jpg", n) == "/o/cat.v2_upscayl_4x_m.png"
+    let w = core.paths.Naming { model: "m", scale: "4", save_as: "jpg", custom_width: "800" }
+    assert core.paths.batch_folder("/o", w) == "/o/upscayl_jpg_m_800px"
+    assert core.paths.cloud_output_name("/i/cat.png", n) == "cat_upscayl_cloud_4x_m.png"
+    assert core.paths.models_dir("mine", .Some("/c/models"), "/b") == "/c/models"
+    assert core.paths.models_dir("remacri-4x", .Some("/c/models"), "/b") == "/b"
+    assert core.paths.xdg(.Some("rel"), "/h", ".cache") == "/h/.cache"
+    assert core.engine.stage("45.00%") is .Percent { .. }
+    assert core.engine.stage("Scaling and converting") is .Converting
+    assert core.engine.classify_error("Error: invalid tile size") is .TileSize
+    // "thread" contains "read": the substring misfire upstream has.
+    assert core.engine.classify_error("thread failed") is .ReadWrite
+    }
+}
+
+test "custom model scan" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("core-models")?
+    defer t.close()?
+    let dir = t.join("models")?
+    std.sys.Fs.create_dir(dir)?
+    for f in ["a-2x.param", "a-2x.bin", "B.PARAM", "note.txt", "c.Bin"] { std.sys.write_text("$dir/$f", "x")? }
+    let ids = try { core.models.scan(dir)? } catch { _ => Vec.new<str>() }
+    assert ids.len() == 2 && ids.contains("a-2x") && ids.contains("B")
+    assert core.models.is_models_folder(dir)
+    assert !core.models.is_models_folder(t.join("other")?)
+    }
+}
+
+test "settings round trip, partial and missing files" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("core-settings")?
+    defer t.close()?
+    let path = t.join("cfg/settings.json")?
+    let d = core.settings.load(path)
+    assert d.language == "en" && d.keepModelMinutes == 5 && d.showOnboarding && d.scale == "4"
+    d.gpuId = "1"
+    d.tileSize = .Some(64)
+    d.userStats.totalUpscayls = 3
+    core.settings.save(path, d)?
+    let back = core.settings.load(path)
+    assert back.gpuId == "1" && back.tileSize is .Some(64) && back.userStats.totalUpscayls == 3
+    std.sys.write_text(path, r#"{"theme":"nord"}"#)?
+    let part = core.settings.load(path)
+    assert part.theme == "nord" && part.saveImageAs == "png" && part.selectedModelId == "upscayl-standard-4x"
+    let s = core.settings.Stats { totalUpscayls: 1, averageUpscaylTime: 100.0, lastUsedAt: 1000 }
+    core.settings.finished(mut s, 1300)
+    assert s.lastUpscaylDuration == 300 && s.averageUpscaylTime == 200.0
+    }
+}
+
+test "translations from the real locale files" {
+    provide { std.sys.Host } {
+    let dir = "${repo_root()}/renderer/locales"
+    let fr = core.i18n.load(dir, "fr")
+    assert fr.t("Error") != "Error"
+    assert fr.t("no such key {x}") == "no such key {x}"
+    let values: Vec<(str, str)> = Vec.new()
+    values.push(("data", "boom"))
+    assert fr.tv("x {data} {data}", values) == "x boom boom"
+    for code in ["ar", "en", "tr", "ru", "uk", "ja", "zh", "es", "fr", "de", "vi", "pt", "ptBR", "id", "caVAL", "hu", "pl"] {
+        let l = core.i18n.load(dir, code)
+        assert l.table.len() > 400
+    }
+    }
+}

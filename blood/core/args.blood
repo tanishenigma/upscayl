@@ -1,0 +1,58 @@
+/// electron/utils/get-arguments.ts. Empty string and 0 mean "not set", as there.
+namespace core.args
+
+pub struct Options {
+    models_path: str,
+    model: str,
+    scale: str = "4",
+    gpu_id: str = "",
+    save_as: str = "png",
+    custom_width: str = "",
+    tile_size: u64 = 0,
+    compression: str = "0",
+    tta: bool = false,
+}
+
+/// `input` is `inputDir + slash + fileName`, or a folder for a batch.
+pub fn single(input: str, output: str, o: Options) -> Vec<str> {
+    build(input, output, o, true)
+}
+
+/// First of two passes: no `-w`, `-c` or `-x`.
+pub fn double_first(input: str, output: str, o: Options) -> Vec<str> {
+    build(input, output, o, false)
+}
+
+/// Second pass upscales the first pass's output in place.
+pub fn double_second(output: str, o: Options) -> Vec<str> {
+    build(output, output, o, true)
+}
+
+pub fn batch(input_dir: str, output_dir: str, o: Options) -> Vec<str> {
+    build(input_dir, output_dir, o, true)
+}
+
+fn build(input: str, output: str, o: Options, full: bool) -> Vec<str> {
+    let a: Vec<str> = Vec.new()
+    let include_scale = core.models.scale_of(o.model) != o.scale && o.custom_width.is_empty()
+    push2(mut a, "-i", input)
+    push2(mut a, "-o", output)
+    if include_scale { push2(mut a, "-s", o.scale) }
+    push2(mut a, "-m", o.models_path)
+    push2(mut a, "-n", o.model)
+    if !o.gpu_id.is_empty() { push2(mut a, "-g", o.gpu_id) }
+    push2(mut a, "-f", o.save_as)
+    if full {
+        if !o.custom_width.is_empty() { push2(mut a, "-w", o.custom_width) }
+        push2(mut a, "-c", o.compression)
+    }
+    if o.tile_size > 0 { push2(mut a, "-t", "${o.tile_size}") }
+    if full && o.tta { a.push("-x") }
+    a
+}
+
+/// spawn-upscayl.ts drops empty strings, including an empty value after its flag.
+fn push2(mut a: Vec<str>, flag: str, value: str) {
+    a.push(flag.clone())
+    if !value.is_empty() { a.push(value.clone()) }
+}
