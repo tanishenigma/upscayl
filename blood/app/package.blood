@@ -1,0 +1,19 @@
+Package {
+    name: "upscayl"
+    version: "0.1.0"
+    entry: "upscayl.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "image" }
+        Dep { name: "core" }
+    ]
+    ffi: Ffi {
+        symbols: ["upl_*"]
+        linux: Link {
+            c_sources: ["portal.c"]
+            c_flags: ["-I/usr/include/dbus-1.0", "-I/usr/lib/dbus-1.0/include"]
+            libs: ["dbus-1"]
+        }
+    }
+}

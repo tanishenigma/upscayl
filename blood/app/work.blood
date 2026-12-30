@@ -1,0 +1,228 @@
+/// Background tasks: the native picker, image decoding, and the upscale job.
+/// None of them touches the window.
+namespace upscayl
+
+extern service Portal {
+    fn open(title: [u8], directory: i32, timeout_ms: i64, mut out: [u8]) -> i32 = "upl_portal_open"
+}
+
+/// Longest side of an uploaded preview.
+pub const PREVIEW: u32 = 2048
+const TITLE: str = "Upscayl"
+
+/// `upscayl --pick file|folder`: the portal call blocks, so it gets its own
+/// process. Prints the path, or nothing when cancelled. Exit 3: no portal.
+pub fn pick_main(folder: bool) -> u8 needs { Portal, std.sys.Stdio } {
+    let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    let directory: i32 = if folder { 1 } else { 0 }
+    let code = Portal.open(std.bytes.of_str(TITLE).view_of(), directory, 0i64, mut buf.items.slice_mut(0, 8192))
+    if code == 1 { return 0 }
+    if code != 0 { return 3 }
+    let n: u64 = 0
+    while n < 8191 && buf[n] != 0u8 { n += 1 }
+    try {
+        std.sys.Stdio.write_out(buf.view_of()[0..n])?
+        0u8
+    } catch {
+        _ => 3u8,
+    }
+}
+
+pub struct Picked {
+    folder: bool,
+    path: str,
+    error: str = "",
+}
+
+pub enum PickReply {
+    Child { pid: u64 },
+    Done { picked: Picked },
+}
+
+/// Runs `cmd` and returns (exit code, stdout). The pid goes out first so that
+/// quitting can close an open chooser.
+fn output(move cmd: std.sys.Command, out: std.sync.Channel<PickReply>) -> (u8, str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    let _ = out.try_send(.Child { pid: child.pid().to_u64() })
+    let all = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        chunk.clear()
+        let n = try {
+            child.read_stdout_within(mut chunk, 3_600_000_000_000)?
+        } catch {
+            e => {
+                child.abort()
+                fail e
+            },
+        }
+        if n == 0 { break }
+        for b in chunk.view_of() { all.push_byte(b) }
+    }
+    let code = match child.wait()? {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+    let text = try { all.to_str()? } catch { _ => "" }
+    (code, text)
+}
+
+fn trim_newline(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+fn zenity(folder: bool, out: std.sync.Channel<PickReply>) -> (u8, str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("zenity")
+    std.sys.arg(mut cmd, "--file-selection")
+    if folder {
+        std.sys.arg(mut cmd, "--directory")
+    } else {
+        std.sys.arg(mut cmd, "--file-filter=Images | *.png *.jpg *.jpeg *.jfif *.webp *.PNG *.JPG *.JPEG *.JFIF *.WEBP")
+    }
+    output(move cmd, out)?
+}
+
+pub fn pick_worker(exe: str, requests: std.sync.Channel<bool>, out: std.sync.Channel<PickReply>)
+    needs { std.sys.Process } {
+    while true {
+        let folder = try { requests.recv()? } catch { _ => break }
+        let picked = Picked { folder, path: "" }
+        try {
+            let cmd = std.sys.command(exe)
+            std.sys.arg(mut cmd, "--pick")
+            std.sys.arg(mut cmd, if folder { "folder" } else { "file" })
+            let (code, text) = output(move cmd, out)?
+            if code == 3 {
+                let (_, alt) = zenity(folder, out)?
+                picked.path = trim_newline(alt)
+            } else {
+                picked.path = text.clone()
+            }
+        } catch {
+            _ => picked.error = "No file chooser available (xdg-desktop-portal or zenity)",
+        }
+        let _ = out.try_send(.Done { picked: move picked })
+    }
+}
+
+pub struct LoadRequest {
+    path: str,
+    generation: u64,
+    result: bool,
+}
+
+pub struct Loaded {
+    generation: u64,
+    result: bool,
+    path: str,
+    /// Preview texels, empty when no preview could be made.
+    pixels: Vec<u8> = Vec.new(),
+    pw: u64 = 0,
+    ph: u64 = 0,
+    w: u64 = 0,
+    h: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// Decodes and shrinks to `PREVIEW` in process. False when over the decoder's
+/// hard ceiling or unreadable.
+fn decode_preview(mut out: Loaded, data: [u8]) -> bool {
+    try {
+        let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+        let full = image.decode(data, caps)?
+        out.w = full.w.to_u64()
+        out.h = full.h.to_u64()
+        let long = if full.w > full.h { full.w } else { full.h }
+        if long > PREVIEW {
+            let w = std.num.max(1u64, full.w.to_u64() * PREVIEW.to_u64() / long.to_u64())
+            let h = std.num.max(1u64, full.h.to_u64() * PREVIEW.to_u64() / long.to_u64())
+            let small = image.resize_with_cap(full, w.to_u32(), h.to_u32(), image.MAX_RASTER_PIXELS)?
+            out.pw = small.w.to_u64()
+            out.ph = small.h.to_u64()
+            out.pixels = small.pixels.clone()
+        } else {
+            out.pw = out.w
+            out.ph = out.h
+            out.pixels = full.pixels.clone()
+        }
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Images too large to decode here are shrunk by ImageMagick, if installed.
+fn magick_preview(mut out: Loaded, temp: str) needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let id = std.sys.command("magick")
+        std.sys.arg(mut id, "identify")
+        std.sys.arg(mut id, "-format")
+        std.sys.arg(mut id, "%w %h")
+        std.sys.arg(mut id, "${out.path}[0]")
+        let size = std.sys.Process.run(id)?
+        let parts = size.stdout.split(" ")
+        if parts.len() < 2 { return }
+        let w = std.num.parse_u64(parts[0]) catch { _ => 0u64 }
+        let h = std.num.parse_u64(parts[1]) catch { _ => 0u64 }
+        let shrink = std.sys.command("magick")
+        std.sys.arg(mut shrink, "${out.path}[0]")
+        std.sys.arg(mut shrink, "-resize")
+        std.sys.arg(mut shrink, "${PREVIEW}x${PREVIEW}>")
+        std.sys.arg(mut shrink, "-depth")
+        std.sys.arg(mut shrink, "8")
+        std.sys.arg(mut shrink, "png:$temp")
+        let _ = std.sys.Process.run(shrink)?
+        let small = std.sys.Fs.read(temp)?
+        if decode_preview(mut out, small.view_of()) {
+            out.w = w
+            out.h = h
+        }
+        std.sys.Fs.remove(temp)?
+    } catch {
+        _ => {},
+    }
+}
+
+pub fn load(request: LoadRequest, temp: str) -> Loaded needs { std.sys.Fs, std.sys.Process } {
+    let out = Loaded { generation: request.generation, result: request.result, path: request.path.clone() }
+    try {
+        let data = std.sys.Fs.read(request.path)?
+        out.bytes = data.len()
+        if !decode_preview(mut out, data.view_of()) { magick_preview(mut out, temp) }
+    } catch {
+        _ => {},
+    }
+    out
+}
+
+pub fn load_worker(temp: str, requests: std.sync.Channel<LoadRequest>, out: std.sync.Channel<Loaded>)
+    needs { std.sys.Fs, std.sys.Process } {
+    while true {
+        let request = try { requests.recv()? } catch { _ => break }
+        let done = load(request, temp)
+        let _ = out.try_send(move done)
+    }
+}
+
+/// One job at a time. `finished` is sent after the job's last event.
+pub fn job_worker(ctx: core.jobs.Context, jobs: std.sync.Channel<core.protocol.Command>,
+    events: std.sync.Channel<core.protocol.Event>, finished: std.sync.Channel<bool>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
+    while true {
+        let command = try { jobs.recv()? } catch { _ => break }
+        let again = core.jobs.Context {
+            bin: ctx.bin.clone(),
+            models_dir: ctx.models_dir.clone(),
+            custom_models: ctx.custom_models.clone(),
+            turn_off_notifications: ctx.turn_off_notifications,
+            metadata: core.metadata.Tool { exiftool: ctx.metadata.exiftool.clone(), temp_root: ctx.metadata.temp_root.clone() },
+        }
+        core.jobs.run(again, command, events, stop)
+        let _ = finished.try_send(true)
+    }
+}

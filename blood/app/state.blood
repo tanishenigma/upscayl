@@ -1,0 +1,252 @@
+/// App state and the pure update. Side effects are queued in `effects` and run
+/// by the loop in main.blood.
+namespace upscayl
+
+@derive(Copy, Eq) pub enum Msg {
+    ToggleSourceMenu,
+    PickImage,
+    ToggleModels,
+    Model(u64),
+    Scale(u64),
+    Format(u64),
+    ToggleDouble,
+    PickOutput,
+    Action,
+    Split(f32),
+    Reset,
+    Dismiss,
+    NotPorted,
+}
+
+pub enum Effect {
+    PickImage,
+    PickFolder,
+    Load { path: str },
+    Start,
+    Stop,
+    Save,
+}
+
+pub struct Picture {
+    path: str,
+    id: ui.ImageId = ui.ImageId.none(),
+    /// Source dimensions, not the preview's.
+    w: u64 = 0,
+    h: u64 = 0,
+    bytes: u64 = 0,
+}
+
+pub struct State {
+    settings: core.settings.Settings,
+    image: Option<Picture> = Option.None,
+    result: Option<Picture> = Option.None,
+    output_dir: str = "",
+    loading: bool = false,
+    running: bool = false,
+    stopping: bool = false,
+    percent: str = "",
+    status: str = "",
+    pass: u64 = 0,
+    split: f32 = 0.5,
+    models_open: bool = false,
+    toast: str = "",
+    /// Bumped whenever the input changes, so late decodes are dropped.
+    generation: u64 = 0,
+    effects: std.VecDeque<Effect> = std.VecDeque.new(),
+}
+
+pub const FORMATS: [str; 3] = ["png", "jpg", "webp"]
+pub const SCALES: [str; 5] = ["1", "2", "4", "8", "16"]
+
+/// The built-in ncnn models. Imagine needs sd.cpp, which is not ported.
+pub fn models() -> Vec<core.models.Model> {
+    let v: Vec<core.models.Model> = Vec.new()
+    for m in core.models.built_in() {
+        if !core.models.is_sd_cpp(m.id) {
+            v.push(core.models.Model { id: m.id.clone(), name: m.name.clone(), description: m.description.clone() })
+        }
+    }
+    v
+}
+
+pub fn model_name(id: str) -> str {
+    for m in core.models.built_in() {
+        if m.id == id { return m.name.clone() }
+    }
+    id.clone()
+}
+
+pub fn valid_image(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".jfif") || p.ends_with(".webp")
+}
+
+/// use-upscayl-resolution.ts
+pub fn output_size(w: u64, h: u64, scale: str, double: bool) -> (u64, u64) {
+    let s = std.num.parse_u64(scale) catch { _ => 4u64 }
+    let f = if double { s * s } else { s }
+    (w * f, h * f)
+}
+
+pub fn file_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1048576 { return "${tenths(bytes, 1024)} KB" }
+    "${tenths(bytes, 1048576)} MB"
+}
+
+fn tenths(n: u64, unit: u64) -> str {
+    let t = (n * 10 + unit / 2) / unit
+    if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
+}
+
+/// A new image was chosen or dropped.
+pub fn open_image(mut s: State, path: str) {
+    if s.running {
+        s.toast = "Stop the current upscayl first"
+        return
+    }
+    if !valid_image(path) {
+        s.toast = "Invalid Image: please select a PNG, JPG, JPEG or WEBP file"
+        return
+    }
+    s.generation = s.generation + 1
+    s.image = .Some(Picture { path: path.clone() })
+    s.result = Option.None
+    s.loading = true
+    s.toast = ""
+    if !s.settings.rememberOutputFolder || s.output_dir.is_empty() {
+        s.output_dir = core.paths.directory(path)
+    }
+    s.settings.lastImagePath = path.clone()
+    s.effects.push_back(.Load { path: path.clone() })
+    s.effects.push_back(.Save)
+}
+
+pub fn update(mut s: State, msg: Msg) {
+    match msg {
+        .ToggleSourceMenu => {
+            if !s.running { s.effects.push_back(.PickImage) }
+        }
+        .PickImage => {
+            if !s.running { s.effects.push_back(.PickImage) }
+        }
+        .ToggleModels => {
+            if !s.running { s.models_open = !s.models_open }
+        }
+        .Model(i) => {
+            let all = models()
+            if i < all.len() {
+                s.settings.selectedModelId = all[i].id.clone()
+                s.models_open = false
+                s.effects.push_back(.Save)
+            }
+        }
+        .Scale(i) => {
+            if !s.running && i < 5 {
+                s.settings.scale = SCALES[i].clone()
+                s.effects.push_back(.Save)
+            }
+        }
+        .Format(i) => {
+            if !s.running && i < 3 {
+                s.settings.saveImageAs = FORMATS[i].clone()
+                s.effects.push_back(.Save)
+            }
+        }
+        .ToggleDouble => {
+            if !s.running {
+                s.settings.doubleUpscayl = !s.settings.doubleUpscayl
+                s.effects.push_back(.Save)
+            }
+        }
+        .PickOutput => {
+            if !s.running { s.effects.push_back(.PickFolder) }
+        }
+        .Action => {
+            if s.running {
+                if !s.stopping {
+                    s.stopping = true
+                    s.effects.push_back(.Stop)
+                }
+            } else if s.image.is_none() {
+                s.toast = "Please select an image to upscale"
+            } else if s.output_dir.is_empty() {
+                s.toast = "Please select an output folder first"
+            } else {
+                s.running = true
+                s.stopping = false
+                s.result = Option.None
+                s.percent = ""
+                s.status = "Starting..."
+                s.pass = 0
+                s.toast = ""
+                s.models_open = false
+                s.effects.push_back(.Start)
+            }
+        }
+        .Split(r) => s.split = r
+        .Reset => {
+            if !s.running {
+                s.generation = s.generation + 1
+                s.image = Option.None
+                s.result = Option.None
+                s.loading = false
+                s.split = 0.5
+            }
+        }
+        .Dismiss => s.toast = ""
+        .NotPorted => s.toast = "Not ported to the Blood version yet"
+    }
+}
+
+/// Applies one engine event. Returns the output file to preview, if it finished.
+pub fn engine_event(mut s: State, move e: core.protocol.Event) -> Option<str> {
+    match move e {
+        .Progress { line } => {
+            match core.engine.stage(line) {
+                .Percent { text } => {
+                    if text.ends_with("%") {
+                        if text == "0.00%" { s.pass = s.pass + 1 }
+                        s.percent = text.clone()
+                        s.status = ""
+                    }
+                }
+                .Converting => s.status = "Scaling and converting image..."
+                .Successful => s.status = "Upscayl Successful!"
+                .Other => {}
+            }
+        }
+        .Finishing => s.status = "Processing the image..."
+        .Warning { message } => s.toast = message.clone()
+        .Error { message } => s.toast = message.clone()
+        .MetadataError { message } => s.toast = "Metadata not copied: $message"
+        .Done { output } => return .Some(output.clone())
+        .DoubleDone { output } => return .Some(output.clone())
+        _ => {}
+    }
+    Option.None
+}
+
+/// The upscale command for the current choices.
+pub fn command(s: State, input: str) -> core.protocol.Command {
+    let tile = match s.settings.tileSize {
+        .Some(t) => t,
+        .None => 0u64,
+    }
+    let request = core.protocol.Request {
+        input: input.clone(),
+        output_dir: s.output_dir.clone(),
+        model: s.settings.selectedModelId.clone(),
+        scale: s.settings.scale.clone(),
+        gpu_id: s.settings.gpuId.clone(),
+        save_as: s.settings.saveImageAs.clone(),
+        overwrite: s.settings.overwrite,
+        compression: "${s.settings.compression}",
+        custom_width: "${s.settings.customWidth}",
+        use_custom_width: s.settings.useCustomWidth && s.settings.customWidth > 0,
+        tile_size: tile,
+        tta: s.settings.ttaMode,
+        copy_metadata: s.settings.copyMetadata,
+    }
+    if s.settings.doubleUpscayl { .DoubleUpscale { request } } else { .Upscale { request } }
+}

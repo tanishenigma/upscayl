@@ -83,7 +83,7 @@ The Electron IPC table maps to two enums, `Command` (app -> core) and `Event` (c
 ### IPC inventory (`C/electron-commands.ts`, `E/index.ts`)
 Channel string in code is the command name; behaviour listed here, group in brackets.
 - [ ] SELECT_FILE [2] image dialog (png jpg jpeg jfif webp, upper/lower), default last path, invalid -> error box, returns path|null
-- [ ] SELECT_FOLDER [2] directory dialog, returns path|null
+- [x] SELECT_FOLDER [2] directory dialog, returns path|null
 - [ ] GET_FILE_SIZE [2] bytes|null for files
 - [ ] GET_DROPPED_PATH_TYPE [2] `file`|`directory`|null
 - [ ] UPSCAYL [2] / UPSCAYL_DONE, _PROGRESS, _WARNING, _ERROR, SCALING_AND_CONVERTING, METADATA_ERROR [2]
@@ -116,12 +116,12 @@ Channel string in code is the command name; behaviour listed here, group in brac
 - [ ] Step 2: model picker button (thumbnail, name, description); Double Upscayl switch; SAVE IMAGE AS tabs PNG/JPG/WEBP
 - [ ] Image scale control (see Settings)
 - [ ] Step 3: Set Output Folder button ("Not Selected" / "Defaults to Image's path"), basename + full path
-- [ ] Step 4: "Upscayl 🚀" / STOP; output resolution shown (`use-upscayl-resolution.ts`: W*S, or W*S*S for double; with custom width the height follows ratio)
+- [x] Step 4: "Upscayl 🚀" / STOP; output resolution shown (`use-upscayl-resolution.ts`: W*S, or W*S*S for double; with custom width the height follows ratio)
 - [ ] Guards: no image -> "Please select an image to upscale"; no output folder -> "Please select an output folder first"
 
 ### Select and load (`R/home.tsx`, `R/lib/valid-formats.ts`)
 - [ ] Valid: png jpg jpeg jfif webp, else "Invalid Image" toast and reset
-- [ ] Selecting/dropping a file sets output dir to its folder unless `rememberOutputFolder`
+- [x] Selecting/dropping a file sets output dir to its folder unless `rememberOutputFolder`
 - [ ] Drop on empty viewport; double-click empty viewport opens picker
 - [ ] Paste image (needs output folder): writes `<out>/.temp-H-M-S-<name>` then loads it (`RC/main-content/index.tsx`)
 

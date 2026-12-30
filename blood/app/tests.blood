@@ -1,0 +1,88 @@
+namespace upscayl.tests
+
+fn state() -> upscayl.State { upscayl.State { settings: core.settings.Settings {} } }
+
+test "guards, run, stop" {
+    let s = state()
+    upscayl.update(mut s, .Action)
+    assert s.toast == "Please select an image to upscale" && !s.running
+    upscayl.open_image(mut s, "/pics/a.txt")
+    assert s.image.is_none()
+    upscayl.open_image(mut s, "/pics/A.JPG")
+    assert s.image.is_some() && s.output_dir == "/pics" && s.loading
+    s.effects.clear()
+    upscayl.update(mut s, .Action)
+    assert s.running
+    upscayl.update(mut s, .Action)
+    upscayl.update(mut s, .Action)
+    assert s.stopping && s.effects.len() == 2
+    upscayl.open_image(mut s, "/pics/b.png")
+    assert s.generation == 1
+}
+
+test "progress and done events" {
+    let s = state()
+    assert upscayl.engine_event(mut s, .Progress { line: "0.00%" }) is .None
+    assert s.pass == 1 && s.percent == "0.00%"
+    let _ = upscayl.engine_event(mut s, .Finishing)
+    assert s.status == "Processing the image..."
+    assert upscayl.engine_event(mut s, .Done { output: "/o.png" }) is .Some(_)
+}
+
+test "model, scale and format reach the command" {
+    let s = state()
+    upscayl.update(mut s, .Model(1))
+    upscayl.update(mut s, .Scale(1))
+    upscayl.update(mut s, .Format(2))
+    upscayl.update(mut s, .ToggleDouble)
+    match upscayl.command(s, "/a.png") {
+        .DoubleUpscale { request } => assert request.model == "upscayl-lite-4x" && request.scale == "2" && request.save_as == "webp"
+        _ => assert false
+    }
+}
+
+test "sizes" {
+    let (w, h) = upscayl.output_size(10, 20, "4", true)
+    assert w == 160 && h == 320
+    assert upscayl.file_size(344678) == "336.6 KB"
+    let (cw, ch) = upscayl.contain(200, 100, 100.0, 100.0)
+    assert cw == 100.0 && ch == 50.0
+    assert upscayl.tail("abcdef", 3) == "...def"
+}
+
+test "large previews are downscaled" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("upscayl-app")?
+        defer t.close()?
+        let path = "${t.path()}/big.png"
+        let big = image.Image { w: 4000, h: 1000, pixels: Vec.filled<u8>(16000000, 128u8) }
+        std.sys.Fs.write(path, image.png_encode(big)?)?
+        let l = upscayl.load(upscayl.LoadRequest { path: path.clone(), generation: 0, result: false }, "${t.path()}/p.png")
+        assert l.w == 4000 && l.h == 1000 && l.pw == 2048 && l.ph == 512
+    }
+}
+
+test "dragging the slider through the real input routing moves the split" {
+    provide { ui.WindowHost } {
+    let s = state()
+    s.image = .Some(upscayl.Picture { path: "/a.png", id: ui.ImageId { raw: 1 }, w: 400, h: 300 })
+    s.result = .Some(upscayl.Picture { path: "/b.png", id: ui.ImageId { raw: 2 }, w: 1600, h: 1200 })
+    let w = ui.Scene.open<upscayl.Msg>(512, 960.0, 720.0)
+    let sh = ui.Window.open(960.0, 720.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    let text = ui.OutlineText { advance: 7.5 }
+    w.input_with(mut s, .Tick { now_ns: 500000000 }, upscayl.draw, on)
+    let k = w.step_with(s, mut sh, text, upscayl.draw)
+    let _ = sh.present_offscreen(mut w, k, false)
+    // the viewport is centred at x 678, y ~340 in a 960x720 window
+    w.input_with(mut s, .Down { x: 678.0, y: 340.0 }, upscayl.draw, on)
+    w.input_with(mut s, .Move { x: 560.0, y: 340.0 }, upscayl.draw, on)
+    w.input_with(mut s, .Up { x: 560.0, y: 340.0 }, upscayl.draw, on)
+    assert s.split > 0.0 && s.split < 0.4
+    sh.close()
+    }
+}
+
+fn on(mut s: upscayl.State, move msg: upscayl.Msg, move cmds: ui.Cmds<upscayl.Msg>) -> ui.Cmds<upscayl.Msg> {
+    upscayl.update(mut s, msg)
+    move cmds
+}

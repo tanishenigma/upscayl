@@ -1,0 +1,471 @@
+/// usage: upscayl [--image FILE] [--drop PATH] [--output DIR] [--run]
+///                [--models] [--double] [--stop-after PCT]
+///                [--shot OUT.png [--size WxH] [--split R] [--shot-at PCT]]
+/// `--shot` renders headless, drives the job to the end and exits.
+namespace upscayl
+
+pub struct Options {
+    image: str = "",
+    drop: str = "",
+    output: str = "",
+    run: bool = false,
+    shot: str = "",
+    split: f32 = -1.0,
+    stop_after: f64 = -1.0,
+    shot_at: f64 = -1.0,
+    models: bool = false,
+    double: bool = false,
+    w: f32 = 960.0,
+    h: f32 = 720.0,
+}
+
+pub struct Paths {
+    root: str,
+    settings: str,
+    cache: str,
+}
+
+struct Links {
+    pick: std.sync.Channel<bool>,
+    picked: std.sync.Channel<PickReply>,
+    load: std.sync.Channel<LoadRequest>,
+    loaded: std.sync.Channel<Loaded>,
+    jobs: std.sync.Channel<core.protocol.Command>,
+    events: std.sync.Channel<core.protocol.Event>,
+    finished: std.sync.Channel<bool>,
+    stop: std.sync.Channel<bool>,
+}
+
+/// What the loop keeps outside the drawn state.
+struct Loop {
+    state: State,
+    /// Output file of the job in flight.
+    output: str = "",
+    loads: u64 = 0,
+    picker: u64 = 0,
+    picking: bool = false,
+    preview: Vec<ui.ImageId> = Vec.new(),
+}
+
+fn options(args: Vec<str>) -> Options {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        i += 1
+        if a == "--run" { o.run = true; continue }
+        if a == "--models" { o.models = true; continue }
+        if a == "--double" { o.double = true; continue }
+        if next.is_empty() { continue }
+        i += 1
+        if a == "--image" { o.image = next.clone() }
+        if a == "--drop" { o.drop = next.clone() }
+        if a == "--output" { o.output = next.clone() }
+        if a == "--shot" { o.shot = next.clone() }
+        if a == "--split" { o.split = (std.num.parse_f64(next) ?? -1.0).to_f32() }
+        if a == "--stop-after" { o.stop_after = std.num.parse_f64(next) ?? -1.0 }
+        if a == "--shot-at" { o.shot_at = std.num.parse_f64(next) ?? -1.0 }
+        if a == "--size" {
+            let p = next.split("x")
+            if p.len() == 2 {
+                o.w = (std.num.parse_f64(p[0]) ?? 960.0).to_f32()
+                o.h = (std.num.parse_f64(p[1]) ?? 720.0).to_f32()
+            }
+        }
+    }
+    o
+}
+
+fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { fallback.clone() } else { v.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+fn has_engine(root: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists("$root/resources/linux/bin/upscayl-bin")? } catch { _ => false }
+}
+
+/// UPSCAYL_ROOT, else the nearest directory above the working directory or
+/// the executable that holds `resources/linux/bin`.
+fn find_root(exe: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let given = env("UPSCAYL_ROOT", "")
+    if !given.is_empty() { return given }
+    for start in [env("PWD", "."), exe.clone()] {
+        let dir = start.clone()
+        while !dir.is_empty() {
+            if has_engine(dir) { return dir }
+            dir = core.paths.directory(dir)
+        }
+    }
+    "."
+}
+
+/// The executable's own path: the first mapping that ends in the binary name.
+fn own_path() -> str needs { std.sys.Fs } {
+    try {
+        let maps = std.sys.Fs.read_text("/proc/self/maps")?
+        for line in maps.split("\n") {
+            if line.contains("r-xp") || line.contains("r--p") {
+                let at = line.find("/")?
+                return line[at..line.len()].clone()
+            }
+        }
+        ""
+    } catch {
+        _ => "",
+    }
+}
+
+fn paths() -> Paths needs { std.sys.Env, std.sys.Fs } {
+    let home = env("HOME", ".")
+    let config = core.paths.xdg(std.sys.Env.var("XDG_CONFIG_HOME"), home, ".config")
+    Paths {
+        root: find_root(own_path()),
+        settings: core.paths.settings_file(config),
+        cache: core.paths.xdg(std.sys.Env.var("XDG_CACHE_HOME"), home, ".cache"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--pick" {
+            provide { Portal } { pick_main(args[1] == "folder") }
+        } else {
+            provide { ui.WindowHost, ui.DropHost, std.tasks.PoolTasks } { run(options(args)) }
+        }
+    }
+}
+
+fn run(move o: Options) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.DropHost } {
+    let p = paths()
+    // Resolves to this binary in the spawned child too.
+    let exe = "/proc/self/exe"
+    let res = core.paths.dev_resources(p.root, "linux")
+    let settings = core.settings.load(p.settings)
+    let ctx = core.jobs.Context {
+        bin: res.bin.clone(),
+        models_dir: res.models.clone(),
+        custom_models: settings.customModelsPath.clone(),
+        turn_off_notifications: settings.turnOffNotifications,
+        metadata: core.metadata.Tool { exiftool: "exiftool", temp_root: core.paths.metadata_temp_root(p.cache) },
+    }
+    let temp_dir = "${p.cache}/upscayl-blood"
+    try { std.sys.Fs.make_dir_all(temp_dir)? } catch { _ => {} }
+    let temp = "$temp_dir/preview-${ui.WindowHost.now_ns()}.png"
+
+    let headless = !o.shot.is_empty()
+    let mode = if headless { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.Standard {} }
+    let sh = ui.Window.open(o.w, o.h, "Upscayl", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("window open failed")
+        return 2
+    }
+    if !headless { let _ = sh.set_min_size(760.0, 640.0) }
+
+    let links = Links {
+        pick: std.sync.Channel<bool>.new(1),
+        picked: std.sync.Channel<PickReply>.new(0),
+        load: std.sync.Channel<LoadRequest>.new(0),
+        loaded: std.sync.Channel<Loaded>.new(0),
+        jobs: std.sync.Channel<core.protocol.Command>.new(0),
+        events: std.sync.Channel<core.protocol.Event>.new(0),
+        finished: std.sync.Channel<bool>.new(0),
+        stop: std.sync.Channel<bool>.new(1),
+    }
+    let state = State { settings: move settings }
+    if state.settings.rememberOutputFolder {
+        if state.settings.savedOutputPath is .Some(dir) { state.output_dir = dir.clone() }
+    }
+    if o.double { state.settings.doubleUpscayl = true }
+    let app = Loop { state: move state }
+
+    let code = 0u8
+    scope {
+        let picker = fork { pick_worker(exe, links.pick, links.picked) }
+        let loader = fork { load_worker(temp, links.load, links.loaded) }
+        let jobber = fork { job_worker(ctx, links.jobs, links.events, links.finished, links.stop) }
+        code = window_loop(mut sh, mut app, o, links, p)
+
+        // Stop whatever is still running so the joins below return.
+        let _ = links.stop.try_send(true)
+        if app.picking && app.picker > 0 {
+            try { std.sys.Process.kill(app.picker, 15)? } catch { _ => {} }
+        }
+        links.pick.close()
+        links.load.close()
+        links.jobs.close()
+        picker.join_ok()
+        loader.join_ok()
+        jobber.join_ok()
+    }
+    let Links { pick, picked, load, loaded, jobs, events, finished, stop } = move links
+    pick.close_drain { move _ => {} }
+    picked.close_drain { move _ => {} }
+    load.close_drain { move _ => {} }
+    loaded.close_drain { move _ => {} }
+    jobs.close_drain { move _ => {} }
+    events.close_drain { move _ => {} }
+    finished.close_drain { move _ => {} }
+    stop.close_drain { move _ => {} }
+    sh.close()
+    code
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, msg)
+    move cmds
+}
+
+fn save(s: State, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        core.settings.save(path, s.settings)?
+    } catch {
+        e => std.sys.Stdio.eprintln("settings not saved: $e"),
+    }
+}
+
+fn perform(mut app: Loop, links: Links, p: Paths) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    while true {
+        let next = app.state.effects.pop_front()
+        let .Some(effect) = move next else { break }
+        match move effect {
+            .PickImage => ask(mut app, links, false),
+            .PickFolder => ask(mut app, links, true),
+            .Load { path } => {
+                let _ = links.load.try_send(LoadRequest { path: path.clone(), generation: app.state.generation, result: false })
+                app.loads += 1
+            }
+            .Start => {
+                let input = match app.state.image {
+                    .Some(i) => i.path.clone(),
+                    .None => "",
+                }
+                // A stop left over from the last job must not cancel this one.
+                let _ = links.stop.try_recv()
+                app.output = ""
+                app.state.settings.userStats.lastUsedAt = ui.WindowHost.now_ns() / 1_000_000
+                std.sys.Stdio.eprintln("upscayl ${input}")
+                let _ = links.jobs.try_send(command(app.state, input))
+            }
+            .Stop => {
+                let _ = links.stop.try_send(true)
+            }
+            .Save => save(app.state, p.settings),
+        }
+    }
+}
+
+fn ask(mut app: Loop, links: Links, folder: bool) {
+    if !app.picking {
+        app.picking = true
+        app.picker = 0
+        let _ = links.pick.try_send(folder)
+    }
+}
+
+/// Uploads a decoded preview, or drops it if the input changed meanwhile.
+fn loaded(mut sh: ui.Window, mut app: Loop, move l: Loaded) needs { ui.WindowHost } {
+    app.loads -= 1
+    if l.generation != app.state.generation { return }
+    if !l.result { app.state.loading = false }
+    let id = if l.pixels.len() > 0 { sh.upload_image(l.pixels.view_of(), l.pw, l.ph) } else { ui.ImageId.none() }
+    if !id.is_none() { app.preview.push(id) }
+    let picture = Picture { path: l.path.clone(), id, w: l.w, h: l.h, bytes: l.bytes }
+    if l.result {
+        if id.is_none() {
+            app.state.toast = "Saved to ${l.path} (preview unavailable)"
+        } else {
+            app.state.result = .Some(move picture)
+            app.state.split = 0.5
+        }
+    } else {
+        if id.is_none() { app.state.toast = "Could not preview this image" }
+        app.state.image = .Some(move picture)
+    }
+}
+
+/// Drains the workers. True if anything on screen may have changed.
+fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let changed = false
+    while true {
+        let next = links.picked.try_recv()
+        match move next {
+            .Ok(.Child { pid }) => app.picker = pid,
+            .Ok(.Done { picked }) => {
+                app.picking = false
+                changed = true
+                if !picked.error.is_empty() {
+                    app.state.toast = picked.error.clone()
+                } else if !picked.path.is_empty() {
+                    if !picked.folder {
+                        open_image(mut app.state, picked.path)
+                    } else {
+                        app.state.output_dir = picked.path.clone()
+                        if app.state.settings.rememberOutputFolder {
+                            app.state.settings.savedOutputPath = .Some(picked.path.clone())
+                            app.state.effects.push_back(.Save)
+                        }
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    while true {
+        let next = links.loaded.try_recv()
+        match move next {
+            .Ok(l) => {
+                loaded(mut sh, mut app, move l)
+                changed = true
+            },
+            .Err(_) => break,
+        }
+    }
+    // Read `finished` first: every event of that job is then already queued.
+    let done = links.finished.try_recv() is .Ok(_)
+    while true {
+        let next = links.events.try_recv()
+        match move next {
+            .Ok(.Log { line }) => std.sys.Stdio.eprintln(line),
+            .Ok(.Notify { title, body }) => notify(title, body),
+            .Ok(e) => {
+                changed = true
+                if engine_event(mut app.state, move e) is .Some(out) { app.output = out.clone() }
+            },
+            .Err(_) => break,
+        }
+    }
+    if app.state.running && stop_after >= 0.0 && percent(app.state) >= stop_after {
+        update(mut app.state, .Action)
+    }
+    if done {
+        changed = true
+        let stopped = app.state.stopping
+        app.state.running = false
+        app.state.stopping = false
+        app.state.status = ""
+        app.state.percent = ""
+        if stopped {
+            app.state.toast = "Upscayl stopped"
+        } else if !app.output.is_empty() {
+            core.settings.finished(mut app.state.settings.userStats, ui.WindowHost.now_ns() / 1_000_000)
+            app.state.settings.userStats.totalUpscayls += 1
+            app.state.effects.push_back(.Save)
+            let _ = links.load.try_send(LoadRequest { path: app.output.clone(), generation: app.state.generation, result: true })
+            app.loads += 1
+        }
+    }
+    changed
+}
+
+fn percent(s: State) -> f64 {
+    if !s.running || !s.percent.ends_with("%") { return -1.0 }
+    std.num.parse_f64(s.percent[0..s.percent.len() - 1]) ?? -1.0
+}
+
+/// Best effort: only logged when notify-send is missing.
+fn notify(title: str, body: str) needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("notify: $title: $body")
+    try {
+        let cmd = std.sys.command("notify-send")
+        std.sys.arg(mut cmd, title)
+        std.sys.arg(mut cmd, body)
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn busy(app: Loop) -> bool { app.loads > 0 || app.state.running || app.state.effects.len() > 0 }
+
+/// Releases previews that are no longer shown.
+fn collect(mut sh: ui.Window, mut app: Loop) needs { ui.WindowHost } {
+    let keep: Vec<ui.ImageId> = Vec.new()
+    for id in app.preview {
+        let used = (app.state.image is .Some(i) && i.id.raw == id.raw) || (app.state.result is .Some(r) && r.id.raw == id.raw)
+        if used { keep.push(id) } else { sh.release_image(id) }
+    }
+    app.preview = move keep
+}
+
+fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Paths) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.DropHost } {
+    let w = ui.Scene.open<Msg>(512, o.w, o.h)
+    let outline = ui.OutlineText { advance: 7.5 }
+    w.input_with(mut app.state, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, on)
+    let first = w.step_host_with(app.state, mut sh, draw)
+    let headless = !o.shot.is_empty()
+    if headless { let _ = sh.present_offscreen(mut w, first, false) } else { let _ = sh.present(mut w, first, w.wants_frame()) }
+
+    if !o.image.is_empty() { open_image(mut app.state, o.image) }
+    if !o.drop.is_empty() { dropped(mut app.state, o.drop) }
+    // After the input, which defaults the folder to its own.
+    if !o.output.is_empty() { app.state.output_dir = o.output.clone() }
+    if o.models { app.state.models_open = true }
+    let want_run = o.run
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let open = true
+    let settled = 0u64
+    while open {
+        perform(mut app, links, p)
+        if headless {
+            try { std.tasks.sleep(std.time.millis(16))? } catch { _ => break }
+        } else {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            open = sh.poll_inputs_with(16u64, mut into, mut w, mut app.state, outline, draw, on)
+            if !open { break }
+        }
+        let changed = pump(mut sh, mut app, links, o.stop_after)
+        while sh.file_drag() is .Some(d) {
+            match move d {
+                .Drop { paths } => {
+                    if paths.len() > 0 { dropped(mut app.state, paths[0]) }
+                    changed = true
+                }
+                _ => {}
+            }
+        }
+        if want_run && app.loads == 0 && app.state.image.is_some() {
+            want_run = false
+            update(mut app.state, .Action)
+            changed = true
+        }
+        perform(mut app, links, p)
+        collect(mut sh, mut app)
+        if changed { w.invalidate() }
+        w.input_with(mut app.state, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, on)
+        let k = w.step_host_with(app.state, mut sh, draw)
+        if !(k is ui.engine.FrameKind.Idle) {
+            if headless { let _ = sh.present_offscreen(mut w, k, false) } else { let _ = sh.present(mut w, k, w.wants_frame()) }
+        }
+        if headless && o.shot_at >= 0.0 && percent(app.state) >= o.shot_at {
+            let ok = sh.screenshot(o.shot)
+            std.sys.Stdio.eprintln("screenshot ${o.shot} at ${app.state.percent}: $ok")
+            return if ok { 0u8 } else { 4u8 }
+        }
+        let idle = !busy(app) && !want_run
+        settled = if idle { settled + 1 } else { 0u64 }
+        if headless && settled > 20 {
+            if o.split >= 0.0 { app.state.split = o.split }
+            w.invalidate()
+            let last = w.step_host_with(app.state, mut sh, draw)
+            let _ = sh.present_offscreen(mut w, last, false)
+            let ok = sh.screenshot(o.shot)
+            std.sys.Stdio.eprintln("screenshot ${o.shot}: $ok toast=[${app.state.toast}] result=${app.state.result.is_some()}")
+            return if ok { 0u8 } else { 4u8 }
+        }
+    }
+    0
+}
+
+/// A file or folder dropped on the window.
+fn dropped(mut s: State, path: str) needs { std.sys.Fs } {
+    let dir = try { std.sys.Fs.list(path)?; true } catch { _ => false }
+    if dir { s.toast = "Batch folders are not ported yet" } else { open_image(mut s, path) }
+}
