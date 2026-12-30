@@ -1,8 +1,7 @@
 /// Replaces electron-commands.ts string channels.
 namespace core.protocol
 
-/// Fields of the upscale payloads. `noImageProcessing` is unused upstream and dropped;
-/// `keepModelMinutes` arrives with sd.cpp.
+/// Fields of the upscale payloads. `noImageProcessing` is unused upstream and dropped.
 pub struct Request {
     /// Image file, or the folder for a batch.
     input: str,
@@ -18,6 +17,8 @@ pub struct Request {
     tile_size: u64 = 0,
     tta: bool = false,
     copy_metadata: bool = false,
+    /// Upscayl Imagine only; 0 kills the engine after the job.
+    keep_model_minutes: u64 = 5,
 }
 
 pub enum Command {

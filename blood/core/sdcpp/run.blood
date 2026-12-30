@@ -1,0 +1,163 @@
+/// electron/utils/run-sd-cpp.ts
+namespace core.sdcpp
+
+pub struct Upscale {
+    input: str,
+    output: str,
+    scale: str,
+    save_as: str,
+    compression: str,
+}
+
+/// True once `output` is written. False after a stop, or after an `Error` event.
+/// The server stays in `keeper` on success and is killed on failure or stop.
+pub fn upscale(c: Config, job: Upscale, mut keeper: Keeper, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let cancel = Cancel {}
+    let p = paths(data_root(c))
+    try {
+        ensure_installed(c, p, events, stop, mut cancel)?
+    } catch {
+        e => {
+            if !cancel.stopped { core.engine.emit(events, .Error { message: e.message.clone() }) }
+            return false
+        },
+    }
+    if cancel.check(stop) { return false }
+
+    let work = ""
+    let log = ""
+    let ok = try {
+        work = job_dir(c.work_root)?
+        run_job(c, p, job, work, mut keeper, events, stop, mut cancel, mut log)?
+    } catch {
+        e => {
+            if !cancel.stopped { core.engine.emit(events, .Error { message: "Upscayl Imagine failed. ${e.message} $log" }) }
+            false
+        },
+    }
+    if !work.is_empty() {
+        try { std.sys.Fs.remove_tree(work)? } catch { _ => {} }
+    }
+    // A failed server may be in a bad state, for example out of memory, so the next upscale starts a new one.
+    if !ok { keeper.stop() }
+    ok
+}
+
+fn job_dir(root: str) -> str needs { std.sys.Fs } fails { SdError } {
+    let id = unique_id()?
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        let dir = "${std.sys.Fs.resolve(root)?}/job-$id"
+        std.sys.Fs.create_dir(dir)?
+        dir
+    } catch { _ => fail SdError { message: "No work folder in $root." } }
+}
+
+fn tiles_of(path: str, factor: u64) -> u64 needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return 1 }
+    match image.probe(bytes.view_of(), image.Caps.default()) {
+        .Some(h) => count_tiles(h.w.to_u64(), h.h.to_u64(), factor),
+        .None => 1,
+    }
+}
+
+fn run_job(c: Config, p: Paths, job: Upscale, work: str, mut keeper: Keeper, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>, mut cancel: Cancel, mut log: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { SdError } {
+    let factor = factor(job.scale)
+    let input = "$work/input${core.paths.extension(job.input)}"
+    let body = "$work/request.json"
+    try {
+        let _ = std.sys.Fs.copy_file(job.input, input)?
+        let script = build_job_script(std.sys.Fs.read_text(p.script)?, p, JobScript {
+            input: input.clone(),
+            output_pattern: "$work/out_%05d.${job.save_as}",
+            upscale4x: factor == 4,
+            quality: quality(job.compression),
+        })
+        let json = std.bytes.Bytes.new()
+        json.push_str("{\"source\":")
+        std.json.push_str(mut json, script)
+        json.push_str("}")
+        std.sys.write_text(body, json.to_str()?)?
+    } catch {
+        _ => fail SdError { message: "Could not prepare the job." },
+    }
+
+    let held: Option<Server> = Option.None
+    std.mem.swap(mut held, mut keeper.server)
+    let server = match move held {
+        .Some(s) => s,
+        .None => match move start(c, p, events, stop, mut cancel)? {
+            .Some(s) => s,
+            .None => return false,
+        },
+    }
+    // Back in the keeper on every path, so the caller can kill it.
+    let done = try {
+        follow(mut server, body, tiles_of(job.input, factor), events, stop, mut cancel)?
+    } catch {
+        e => {
+            log = server.last_log.clone()
+            keeper.put(move server)
+            fail SdError { message: e.message.clone() }
+        },
+    }
+    keeper.put(move server)
+    if !done { return false }
+
+    try {
+        for e in std.sys.Fs.list(work)? {
+            if e.name.starts_with("out_") {
+                let _ = std.sys.Fs.copy_file("$work/${e.name}", job.output)?
+                return true
+            }
+        }
+    } catch { _ => fail SdError { message: "Could not save the result." } }
+    fail SdError { message: "The engine wrote no picture." }
+}
+
+/// Posts the job and polls it every 500 ms.
+fn follow(mut server: Server, body: str, total: u64, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>, mut cancel: Cancel) -> bool
+    needs { std.sys.Process } fails { SdError } {
+    server.tiles = 0
+    let shown = 0u64
+    let reply = server.request("/dgl/jobs", .Some(body.clone()))?
+    let id = text_field(reply, "id")?
+    while true {
+        let status = text_field(reply, "status")?
+        if status != "queued" && status != "generating" { break }
+        if cancel.check(stop) { return false }
+        server.drain(500_000_000, events)
+        if server.tiles > shown {
+            shown = server.tiles
+            progress(shown, total, events)
+        }
+        if !server.alive { fail SdError { message: "The engine stopped." } }
+        reply = server.request("/jobs/$id", .None)?
+    }
+    server.drain(50_000_000, events)
+    if server.tiles > shown { progress(server.tiles, total, events) }
+    if text_field(reply, "status")? != "completed" { fail SdError { message: error_of(reply) } }
+    true
+}
+
+/// Finished tiles over total, capped at 99, as `NN.NN%`.
+fn progress(done: u64, total: u64, events: std.sync.Channel<core.protocol.Event>) {
+    let h = std.num.min(done * 10000 / total, 9900u64)
+    let cents = h % 100
+    let pad = if cents < 10 { "0" } else { "" }
+    core.engine.emit(events, .Progress { line: "${h / 100}.$pad$cents%" })
+}
+
+fn text_field(json: str, key: str) -> str fails { SdError } {
+    try {
+        std.json.Cursor.new(std.bytes.of_str(json).view_of()).field(key)?.as_str()?
+    } catch { _ => fail SdError { message: "Unexpected engine reply: $json" } }
+}
+
+fn error_of(json: str) -> str {
+    try {
+        std.json.Cursor.new(std.bytes.of_str(json).view_of()).field("error")?.field("message")?.as_str()?
+    } catch { _ => "" }
+}

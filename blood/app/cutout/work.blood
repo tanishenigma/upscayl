@@ -1,0 +1,456 @@
+/// The two threads behind the screen (engine, pixels and files) and `pump`,
+/// which connects them to the state. Neither thread touches the window.
+namespace upscayl.cutout
+
+/// Longest side of an on-screen preview.
+pub const PREVIEW: u64 = 1600
+
+pub struct Config {
+    install: Option<core.cutout.engine.Install> = Option.None,
+    /// Where the engine writes: `core.cutout.engine.output_dir`.
+    cutouts: str,
+    handoffs: str,
+    downloads: str,
+    /// "zenity", or "" to export straight into `downloads`.
+    save_dialog: str = "zenity",
+}
+
+pub struct Job {
+    install: core.cutout.engine.Install,
+    input: str,
+    output: str,
+}
+
+pub enum Command {
+    Load { path: str, cutout: bool, generation: u64 },
+    Preview { look: core.cutout.compose.Look, generation: u64 },
+    Save { source: str, dir: str, name: str, look: core.cutout.compose.Look, key: str, generation: u64 },
+    Export { source: str, name: str, look: core.cutout.compose.Look, generation: u64 },
+    Handoff { source: str, look: core.cutout.compose.Look, generation: u64 },
+}
+
+pub enum Reply {
+    /// The save dialog's pid, so quitting can close it.
+    Child { pid: u64 },
+    Shown { generation: u64, cutout: bool, pixels: Vec<u8>, pw: u64, ph: u64, w: u64, h: u64, bytes: u64 },
+    Saved { generation: u64, path: str, key: str },
+    SaveFailed { generation: u64, message: str },
+    /// "" when the dialog was cancelled or the export failed (`message`).
+    Exported { generation: u64, path: str, message: str },
+    Handed { generation: u64, path: str, message: str },
+}
+
+pub struct Link {
+    jobs: std.sync.Channel<Job>,
+    events: std.sync.Channel<core.cutout.engine.Event>,
+    stop: std.sync.Channel<bool>,
+    commands: std.sync.Channel<Command>,
+    replies: std.sync.Channel<Reply>,
+}
+
+/// Loop-side bookkeeping.
+pub struct Runner {
+    cutouts: str,
+    install: Option<core.cutout.engine.Install> = Option.None,
+    /// Generation of each job the engine thread still owes an end for.
+    running: Vec<u64> = Vec.new(),
+    dialog: u64 = 0,
+    images: Vec<ui.ImageId> = Vec.new(),
+}
+
+pub fn link() -> Link {
+    Link {
+        jobs: std.sync.Channel<Job>.new(0),
+        events: std.sync.Channel<core.cutout.engine.Event>.new(0),
+        stop: std.sync.Channel<bool>.new(1),
+        commands: std.sync.Channel<Command>.new(0),
+        replies: std.sync.Channel<Reply>.new(0),
+    }
+}
+
+pub fn runner(c: Config) -> Runner {
+    let install = match c.install {
+        .Some(i) => Option<core.cutout.engine.Install>.Some(core.cutout.engine.Install { bin: i.bin.clone(), model: i.model.clone() }),
+        .None => Option<core.cutout.engine.Install>.None,
+    }
+    Runner { cutouts: c.cutouts.clone(), install: move install }
+}
+
+pub fn engine_worker(link: Link) needs { std.sys.Fs, std.sys.Process } {
+    while true {
+        let job = try { link.jobs.recv()? } catch { _ => break }
+        let Job { install, input, output } = move job
+        core.cutout.engine.run(install, input, output, link.events, link.stop)
+    }
+}
+
+/// Call before joining the two threads.
+pub fn close(mut r: Runner, link: Link) needs { std.sys.Process } {
+    let _ = link.stop.try_send(true)
+    if r.dialog > 0 {
+        try { std.sys.Process.kill(r.dialog, 15)? } catch { _ => {} }
+    }
+    link.jobs.close()
+    link.commands.close()
+}
+
+/// Call after joining.
+pub fn drain(move link: Link) {
+    let Link { jobs, events, stop, commands, replies } = move link
+    jobs.close_drain { move _ => {} }
+    events.close_drain { move _ => {} }
+    stop.close_drain { move _ => {} }
+    commands.close_drain { move _ => {} }
+    replies.close_drain { move _ => {} }
+}
+
+fn dispatch(mut s: State, mut r: Runner, link: Link) needs { std.sys.Random, std.sys.Fs } {
+    while true {
+        let next = s.todo.pop_front()
+        let .Some(todo) = move next else { break }
+        let generation = s.generation
+        match move todo {
+            .Load { path, cutout } => {
+                let _ = link.commands.try_send(.Load { path: path.clone(), cutout, generation })
+            }
+            .Run { input } => {
+                match r.install {
+                    .None => engine_event(mut s, .Failed { message: core.cutout.engine.NOT_INSTALLED }),
+                    .Some(i) => {
+                        let is_file = try { std.sys.Fs.stat(input)?.kind is .File } catch { _ => false }
+                        let made = try { std.sys.Fs.make_dir_all(r.cutouts)?; true } catch { _ => false }
+                        if !is_file {
+                            engine_event(mut s, .Failed { message: "The selected image could not be read. Check that it still exists and try again." })
+                        } else if !made {
+                            engine_event(mut s, .Failed { message: "Could not create the output folder: ${r.cutouts}" })
+                        } else {
+                            // A stop left over from a finished job must not cancel this one.
+                            if r.running.is_empty() { let _ = link.stop.try_recv() }
+                            r.running.push(generation)
+                            let install = core.cutout.engine.Install { bin: i.bin.clone(), model: i.model.clone() }
+                            let _ = link.jobs.try_send(Job { install: move install, input: input.clone(), output: core.cutout.engine.output_path(r.cutouts) })
+                        }
+                    }
+                }
+            }
+            .Stop => { let _ = link.stop.try_send(true) }
+            .Preview => {
+                // One at a time; a change meanwhile renders once more.
+                if s.previewing {
+                    s.stale = true
+                } else {
+                    s.previewing = true
+                    let _ = link.commands.try_send(.Preview { look: look(s), generation })
+                }
+            }
+            .Save { original } => {
+                let style = if original { core.cutout.compose.Look {} } else { look(s) }
+                let _ = link.commands.try_send(.Save { source: s.result.clone(), dir: output_dir(s), name: file_name(s), look: style, key: save_key(s, original), generation })
+            }
+            .Export => {
+                let _ = link.commands.try_send(.Export { source: s.result.clone(), name: file_name(s), look: look(s), generation })
+            }
+            .Handoff => {
+                let _ = link.commands.try_send(.Handoff { source: s.result.clone(), look: look(s), generation })
+            }
+        }
+    }
+}
+
+/// Call once per loop turn. Sends queued work, applies replies and uploads
+/// previews. True if the screen changed. Drain `s.out` afterwards.
+pub fn pump(mut sh: ui.Window, mut s: State, mut r: Runner, link: Link) -> bool
+    needs { std.sys.Fs, std.sys.Random, ui.WindowHost } {
+    let changed = false
+    dispatch(mut s, mut r, link)
+    while true {
+        let next = link.events.try_recv()
+        match move next {
+            .Ok(e) => {
+                if r.running.is_empty() { continue }
+                let current = r.running[0] == s.generation
+                if !(e is .Progress { .. }) {
+                    let rest: Vec<u64> = Vec.new()
+                    for i in 1u64..r.running.len() { rest.push(r.running[i]) }
+                    r.running = move rest
+                }
+                if current {
+                    engine_event(mut s, move e)
+                    changed = true
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    while true {
+        let next = link.replies.try_recv()
+        match move next {
+            .Ok(reply) => {
+                apply(mut sh, mut s, mut r, move reply)
+                changed = true
+            },
+            .Err(_) => break,
+        }
+    }
+    dispatch(mut s, mut r, link)
+    release(mut sh, s, mut r)
+    changed
+}
+
+fn apply(mut sh: ui.Window, mut s: State, mut r: Runner, move reply: Reply) needs { ui.WindowHost } {
+    match move reply {
+        .Child { pid } => r.dialog = pid
+        .Shown { generation, cutout, pixels, pw, ph, w, h, bytes } => {
+            if cutout {
+                // Every cutout reply ends one render, the load included.
+                s.previewing = false
+                if s.stale {
+                    s.stale = false
+                    s.todo.push_back(.Preview)
+                }
+            }
+            if generation != s.generation { return }
+            let id = if pixels.len() > 0 { sh.upload_image(pixels.view_of(), pw, ph) } else { ui.ImageId.none() }
+            if !id.is_none() { r.images.push(id) }
+            let picture = Picture { id, w, h, bytes }
+            if cutout {
+                s.after = move picture
+                if id.is_none() { s.toast = "Preview unavailable for this image" }
+            } else {
+                s.before = move picture
+            }
+        }
+        .Saved { generation, path, key } => {
+            if generation != s.generation { return }
+            s.save = .Saved
+            s.saved_path = path.clone()
+            s.saved_key = key.clone()
+        }
+        .SaveFailed { generation, message } => {
+            if generation != s.generation { return }
+            s.save = .Error
+            s.toast = "Couldn't save the image: $message"
+        }
+        .Exported { generation, path, message } => {
+            r.dialog = 0
+            if generation != s.generation { return }
+            s.exporting = false
+            if !path.is_empty() {
+                s.toast = "Exported ${core.paths.file_name(path)}"
+                s.out.push_back(.ShowInFolder { path: path.clone() })
+            } else if !message.is_empty() {
+                s.toast = "Couldn't export the image: $message"
+            }
+        }
+        .Handed { generation, path, message } => {
+            if generation != s.generation { return }
+            s.sending = false
+            if !path.is_empty() {
+                s.out.push_back(.SendToUpscayl { path: path.clone(), jpg_warning: s.output_is_jpg })
+            } else {
+                s.toast = "Couldn't send the image to Upscayl: $message"
+            }
+        }
+    }
+}
+
+/// Drops previews no longer on screen.
+fn release(mut sh: ui.Window, s: State, mut r: Runner) needs { ui.WindowHost } {
+    let keep: Vec<ui.ImageId> = Vec.new()
+    for id in r.images {
+        let used = (s.status != .Empty && id.raw == s.before.id.raw) || (s.status == .Complete && id.raw == s.after.id.raw)
+        if used { keep.push(id) } else { sh.release_image(id) }
+    }
+    r.images = move keep
+}
+
+/// A decoded preview kept for re-rendering.
+struct Held {
+    generation: u64 = 0,
+    px: Vec<u8> = Vec.new(),
+    pw: u64 = 0,
+    ph: u64 = 0,
+    w: u64 = 0,
+}
+
+fn decode(path: str) -> image.Image needs { std.sys.Fs } fails { core.cutout.files.FileError } {
+    try {
+        let data = std.sys.Fs.read(path)?
+        let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+        image.decode(data.view_of(), caps)?
+    } catch {
+        _ => fail core.cutout.files.FileError { message: "Could not read the image." },
+    }
+}
+
+/// Reads and shrinks to `PREVIEW`. Empty pixels when that fails.
+fn preview(path: str, mut held: Held) -> (u64, u64) needs { std.sys.Fs } {
+    held.px = Vec.new()
+    held.pw = 0
+    held.ph = 0
+    held.w = 0
+    try {
+        let full = decode(path)?
+        let w = full.w.to_u64()
+        let h = full.h.to_u64()
+        let long = std.num.max(w, h)
+        if long > PREVIEW {
+            let pw = std.num.max(1u64, w * PREVIEW / long)
+            let ph = std.num.max(1u64, h * PREVIEW / long)
+            let small = image.resize_with_cap(full, pw.to_u32(), ph.to_u32(), image.MAX_RASTER_PIXELS)?
+            held.px = small.pixels.clone()
+            held.pw = pw
+            held.ph = ph
+        } else {
+            held.px = full.pixels.clone()
+            held.pw = w
+            held.ph = h
+        }
+        held.w = w
+        (w, h)
+    } catch {
+        _ => (0u64, 0u64),
+    }
+}
+
+fn render(held: Held, look: core.cutout.compose.Look) -> Vec<u8> {
+    let px = held.px.clone()
+    if held.w == 0 { return px }
+    let shown = core.cutout.compose.Look {
+        backdrop: if look.backdrop is .Alpha { core.cutout.compose.Backdrop.Checker { cell: 12 } } else { look.backdrop },
+        feather: look.feather,
+        shadow: look.shadow,
+    }
+    core.cutout.compose.compose(mut px, held.pw, held.ph, shown, held.pw.to_f32() / held.w.to_f32())
+    px
+}
+
+/// The full-size PNG for a look, empty when the engine's file is already it.
+fn full_png(source: str, look: core.cutout.compose.Look) -> Vec<u8>
+    needs { std.sys.Fs } fails { core.cutout.files.FileError } {
+    if core.cutout.compose.untouched(look) { return Vec<u8>.new() }
+    let img = decode(source)?
+    let image.Image { w, h, pixels } = move img
+    let px = pixels.clone()
+    core.cutout.compose.compose(mut px, w.to_u64(), h.to_u64(), look, 1.0)
+    try {
+        image.png_encode(image.Image { w, h, pixels: move px })?
+    } catch {
+        _ => fail core.cutout.files.FileError { message: "Could not encode the image." },
+    }
+}
+
+/// Asks where to export. `(path, confirmed)`, "" when cancelled.
+fn ask_save(c: Config, name: str, replies: std.sync.Channel<Reply>) -> (str, bool) needs { std.sys.Process } {
+    if c.save_dialog.is_empty() { return ("", false) }
+    try {
+        let cmd = std.sys.command(c.save_dialog)
+        std.sys.arg(mut cmd, "--file-selection")
+        std.sys.arg(mut cmd, "--save")
+        std.sys.arg(mut cmd, "--confirm-overwrite")
+        std.sys.arg(mut cmd, "--title=Export PNG")
+        std.sys.arg(mut cmd, "--filename=${c.downloads}/$name")
+        std.sys.arg(mut cmd, "--file-filter=PNG Image | *.png")
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Null
+        opts.stderr = .Null
+        let child = std.sys.spawn_io(cmd, opts)?
+        let _ = replies.try_send(.Child { pid: child.pid().to_u64() })
+        let all = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.with_capacity(1024)
+        while true {
+            chunk.clear()
+            let n = try {
+                child.read_stdout_within(mut chunk, 3_600_000_000_000)?
+            } catch {
+                e => { child.abort(); fail e },
+            }
+            if n == 0 { break }
+            for b in chunk.view_of() { all.push_byte(b) }
+        }
+        let ok = match child.wait()? {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+        let text = try { all.to_str()?.clone() } catch { _ => "" }
+        if !ok || text.is_empty() { return ("", false) }
+        (if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }, true)
+    } catch {
+        _ => ("", false),
+    }
+}
+
+/// Exports through the dialog, or numbered into Downloads without one.
+fn export(c: Config, source: str, name: str, look: core.cutout.compose.Look, replies: std.sync.Channel<Reply>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { core.cutout.files.FileError } {
+    let data = full_png(source, look)?
+    let has_dialog = !c.save_dialog.is_empty() && try {
+        let probe = std.sys.command(c.save_dialog)
+        std.sys.arg(mut probe, "--version")
+        let _ = std.sys.Process.run(probe)?
+        true
+    } catch { _ => false }
+    if has_dialog {
+        let (chosen, confirmed) = ask_save(c, name, replies)
+        if chosen.is_empty() { return "" }
+        return core.cutout.files.export(c.cutouts, source, chosen, confirmed, data.view_of())?
+    }
+    core.cutout.files.validate(c.cutouts, source, data.view_of())?
+    try { std.sys.Fs.make_dir_all(c.downloads)? } catch { _ => {} }
+    let t = core.cutout.files.write_new("${c.downloads}/$name", source, data.view_of(), true)?
+    t.path.clone()
+}
+
+pub fn studio_worker(c: Config, link: Link) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let held = Held {}
+    let saver = core.cutout.files.Saver {}
+    while true {
+        let command = try { link.commands.recv()? } catch { _ => break }
+        match move command {
+            .Load { path, cutout, generation } => {
+                let bytes = try { std.sys.Fs.stat(path)?.len } catch { _ => 0u64 }
+                let tmp = Held {}
+                let (w, h) = preview(path, mut tmp)
+                let pixels = if cutout { render(tmp, core.cutout.compose.Look {}) } else { tmp.px.clone() }
+                let pw = tmp.pw
+                let ph = tmp.ph
+                if cutout {
+                    tmp.generation = generation
+                    held = move tmp
+                }
+                let _ = link.replies.try_send(.Shown { generation, cutout, pixels: move pixels, pw, ph, w, h, bytes })
+            }
+            .Preview { look, generation } => {
+                let pixels = if held.generation == generation { render(held, look) } else { Vec<u8>.new() }
+                let h = if held.pw > 0 { held.ph * held.w / held.pw } else { 0u64 }
+                let _ = link.replies.try_send(.Shown { generation, cutout: true, pixels: move pixels, pw: held.pw, ph: held.ph, w: held.w, h, bytes: 0 })
+            }
+            .Save { source, dir, name, look, key, generation } => {
+                try {
+                    let data = full_png(source, look)?
+                    let path = core.cutout.files.save_cutout(mut saver, c.cutouts, source, dir, name, data.view_of())?
+                    let _ = link.replies.try_send(.Saved { generation, path: path.clone(), key: key.clone() })
+                } catch {
+                    e => { let _ = link.replies.try_send(.SaveFailed { generation, message: e.message.clone() }) },
+                }
+            }
+            .Export { source, name, look, generation } => {
+                try {
+                    let path = export(c, source, name, look, link.replies)?
+                    let _ = link.replies.try_send(.Exported { generation, path: path.clone(), message: "" })
+                } catch {
+                    e => { let _ = link.replies.try_send(.Exported { generation, path: "", message: e.message.clone() }) },
+                }
+            }
+            .Handoff { source, look, generation } => {
+                try {
+                    let data = full_png(source, look)?
+                    let path = if data.len() > 0 { core.cutout.files.handoff(c.cutouts, c.handoffs, source, data.view_of())? } else { source.clone() }
+                    let _ = link.replies.try_send(.Handed { generation, path: path.clone(), message: "" })
+                } catch {
+                    e => { let _ = link.replies.try_send(.Handed { generation, path: "", message: e.message.clone() }) },
+                }
+            }
+        }
+    }
+}

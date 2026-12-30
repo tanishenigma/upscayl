@@ -1,0 +1,24 @@
+/// Folder listing for batch mode (get-image-paths: jpg jpeg png webp avif jfif, not recursive).
+namespace core.files
+
+pub fn is_batch_image(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".png") || n.ends_with(".webp")
+        || n.ends_with(".avif") || n.ends_with(".jfif")
+}
+
+/// Full paths of the images in `folder`, sorted by name. Unreadable folders are empty.
+pub fn images_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    try {
+        for e in std.sys.Fs.list(folder)? {
+            if is_batch_image(e.name) { names.push(e.name.clone()) }
+        }
+    } catch {
+        _ => {},
+    }
+    names.sort()
+    let out: Vec<str> = Vec.new()
+    for n in names { out.push("$folder/$n") }
+    out
+}

@@ -1,0 +1,306 @@
+/// database/{index,migrations,history}.ts: the `runs` table in history.db.
+/// Deletes remove rows only, never files. Open the database with
+/// `provide { sql.sqlite.Open(path, .{}) }` (sets WAL and foreign_keys).
+namespace history
+
+const SCHEMA: str = r#"
+CREATE TABLE runs (
+  id            INTEGER PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  input_path    TEXT NOT NULL,
+  input_sha256  TEXT,
+  output_path   TEXT NOT NULL,
+  thumb_path    TEXT,
+  settings      TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(settings)),
+  batch_id      TEXT,
+  parent_run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+  created_at    INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_runs_output_unique ON runs(output_path);
+CREATE INDEX idx_runs_created   ON runs(created_at DESC, id DESC);
+CREATE INDEX idx_runs_batch     ON runs(batch_id, created_at, id);
+CREATE INDEX idx_runs_input     ON runs(input_path);
+CREATE INDEX idx_runs_input_sha ON runs(input_sha256);
+PRAGMA user_version = 1;
+"#
+
+const UPSERT: str = r#"
+INSERT INTO runs (kind, input_path, input_sha256, output_path, settings, batch_id, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(output_path) DO UPDATE SET
+  kind = excluded.kind, input_path = excluded.input_path, input_sha256 = excluded.input_sha256,
+  settings = excluded.settings, batch_id = excluded.batch_id,
+  parent_run_id = excluded.parent_run_id, created_at = excluded.created_at
+"#
+
+pub const PAGE_SIZE: u64 = 20
+
+/// The settings JSON, with upstream's key names.
+@derive(std.Json)
+pub struct RunSettings {
+    pub entryKind: Option<str> = Option.None,
+    pub model: Option<str> = Option.None,
+    pub scale: Option<str> = Option.None,
+    pub saveImageAs: Option<str> = Option.None,
+    pub cloudTaskId: Option<str> = Option.None,
+}
+
+/// A run to record. `kind` is upscayl, double-upscayl, batch-upscayl or remove-background.
+pub struct NewRun {
+    pub kind: str,
+    pub input_path: str,
+    pub output_path: str,
+    pub model: str = "",
+    pub scale: str = "",
+    pub save_as: str = "",
+    pub cloud_task_id: str = "",
+}
+
+@derive(sql.Row)
+pub struct Row {
+    pub id: i64,
+    pub kind: str,
+    pub input_path: str,
+    pub output_path: str,
+    pub settings: str,
+    pub batch_id: Option<str>,
+    pub created_at: i64,
+    pub batch_count: i64,
+}
+
+pub struct Entry {
+    pub id: i64,
+    pub kind: str,
+    pub input_path: str,
+    pub output_path: str,
+    pub model: str = "",
+    pub scale: str = "",
+    pub batch_id: str = "",
+    pub created_at: i64,
+    /// Rows in the batch when this one stands for it, else 0.
+    pub batch_count: u64 = 0,
+}
+
+pub struct Page {
+    pub items: Vec<Entry>,
+    pub page_count: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Filter { All, Upscayl, Batch, RemoveBackground }
+
+/// Refuses a database written by a newer version.
+pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let version = sql.sqlite.Sqlite.pragma_i64("user_version")?
+    if version > 1 {
+        fail .MigrationMismatch { version }
+    }
+    if version < 1 {
+        sql.exec_script("BEGIN;$SCHEMA COMMIT;")?
+    }
+}
+
+fn opt(s: str) -> Option<str> {
+    if s.is_empty() { Option.None } else { .Some(s.clone()) }
+}
+
+fn insert(r: NewRun, sha: str, batch: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let settings = RunSettings {
+        entryKind: .Some(r.kind.clone()),
+        model: opt(r.model),
+        scale: opt(r.scale),
+        saveImageAs: opt(r.save_as),
+        cloudTaskId: opt(r.cloud_task_id),
+    }
+    let _ = sql.exec(UPSERT, [
+        sql.text(if r.kind == "remove-background" { "bg_remove" } else { "upscale" }),
+        sql.text(r.input_path),
+        if sha.is_empty() { sql.null() } else { sql.text(sha) },
+        sql.text(r.output_path),
+        sql.text(std.json.encode(settings)),
+        if batch.is_empty() { sql.null() } else { sql.text(batch) },
+        sql.int(now_ms),
+    ])?
+}
+
+/// Lower-case hex SHA-256 of a file.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let digest = std.crypto.sha256(data.view_of())
+    let out = ""
+    let digits = "0123456789abcdef"
+    for i in 0..32u64 {
+        let b = digest[i].to_u64()
+        let k6 = b / 16
+        out.push(digits[k6..k6 + 1])
+        let k6 = b % 16
+        out.push(digits[k6..k6 + 1])
+    }
+    out
+}
+
+fn is_image(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".png") || n.ends_with(".webp") || n.ends_with(".avif") || n.ends_with(".jfif")
+}
+
+fn stem(name: str) -> str {
+    let i = name.len()
+    while i > 1 {
+        i = i - 1
+        if name.byte(i) == 46u8 { return name[0..i].clone() }
+    }
+    name.clone()
+}
+
+fn images_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new()
+    for e in std.sys.Fs.list(folder)? {
+        if e.kind == std.sys.FileKind.File && is_image(e.name) { out.push(e.name.clone()) }
+    }
+    out
+}
+
+fn uuid4() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16)?
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let v = b[i].to_u64()
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let hi = if i == 6 { 4u64 } else if i == 8 { 8 + (v / 16) % 4 } else { v / 16 }
+        let k2 = hi
+        out.push(digits[k2..k2 + 1])
+        let k6 = v % 16
+        out.push(digits[k6..k6 + 1])
+    }
+    out
+}
+
+/// saveHistoryEntry: records one finished job and returns the rows written.
+/// For batch-upscayl the two paths are folders; images are paired by stem and
+/// share one batch id. Files are hashed one at a time.
+pub fn record(r: NewRun, now_ms: i64) -> u64
+    needs { sql.Db, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, std.sys.IoError, std.os.Errno } {
+    if r.kind != "batch-upscayl" {
+        let sha = sha256_file(r.input_path)?
+        insert(r, sha, "", now_ms)?
+        return 1
+    }
+    let outputs: Map<str, str> = Map.new()
+    for name in images_in(r.output_path)? {
+        outputs.insert(stem(name), "${r.output_path}/$name")
+    }
+    let pairs: Vec<NewRun> = Vec.new()
+    let shas: Vec<str> = Vec.new()
+    for name in images_in(r.input_path)? {
+        let key = stem(name)
+        if !outputs.contains(key) { continue }
+        let output = match outputs.get_cloned(key) {
+            .Some(o) => o,
+            .None => continue,
+        }
+        let input = "${r.input_path}/$name"
+        shas.push(sha256_file(input)?)
+        pairs.push(NewRun {
+            kind: r.kind.clone(), input_path: input, output_path: output,
+            model: r.model.clone(), scale: r.scale.clone(), save_as: r.save_as.clone(),
+            cloud_task_id: r.cloud_task_id.clone(),
+        })
+    }
+    if pairs.len() == 0 { return 0 }
+    let batch = uuid4()?
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        provide { sql.InTx(t.id()) } {
+            for i in 0..pairs.len() { insert(pairs[i], shas[i], batch, now_ms)? }
+        }
+    })?
+    pairs.len()
+}
+
+fn where_of(f: Filter) -> str {
+    match f {
+        .All => "1",
+        .Upscayl => "kind = 'upscale'",
+        .Batch => "batch_id IS NOT NULL",
+        .RemoveBackground => "kind = 'bg_remove'",
+    }
+}
+
+fn entry(r: Row) -> Entry {
+    let s = try { std.json.decode<RunSettings>(r.settings)? } catch { _ => RunSettings {} }
+    let fallback = if r.kind == "bg_remove" { "remove-background" } else { "upscayl" }
+    Entry {
+        id: r.id,
+        kind: s.entryKind.clone().unwrap_or(fallback.clone()),
+        input_path: r.input_path.clone(),
+        output_path: r.output_path.clone(),
+        model: s.model.clone().unwrap_or(""),
+        scale: s.scale.clone().unwrap_or(""),
+        batch_id: r.batch_id.clone().unwrap_or(""),
+        created_at: r.created_at,
+        batch_count: r.batch_count.to_u64(),
+    }
+}
+
+const COLUMNS: str = "r.id, r.kind, r.input_path, r.output_path, r.settings, r.batch_id, r.created_at"
+
+/// historyPage: 20 per page (0-based). Without `batch` (empty), a batch is
+/// collapsed to its first row; with it, the batch's own rows are listed.
+pub fn page(f: Filter, oldest: bool, number: u64, batch: str) -> Page needs { sql.Db } fails { sql.Error } {
+    let number = if number > 1_000_000_000 { 0u64 } else { number }
+    let dir = if oldest { "ASC" } else { "DESC" }
+    let order = "ORDER BY created_at $dir, id $dir LIMIT ? OFFSET ?"
+    let offset = (number * PAGE_SIZE).to_i64()
+    let limit = PAGE_SIZE.to_i64()
+    let total = 0i64
+    let rows: Vec<Row> = Vec.new()
+    if batch.is_empty() {
+        let w = where_of(f)
+        total = sql.scalar<i64>("SELECT COUNT(DISTINCT COALESCE(batch_id, id)) FROM runs WHERE $w AND output_path <> ''", [])?
+        rows = sql.query_as<Row>(
+            "SELECT $COLUMNS, CASE WHEN batch_id IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM runs b WHERE b.batch_id = r.batch_id) END AS batch_count FROM runs r WHERE $w AND (batch_id IS NULL OR id = (SELECT id FROM runs b WHERE b.batch_id = r.batch_id ORDER BY created_at, id LIMIT 1)) AND output_path <> '' $order",
+            [sql.int(limit), sql.int(offset)],
+        )?
+    } else {
+        total = sql.scalar<i64>("SELECT COUNT(*) FROM runs WHERE batch_id = ? AND output_path <> ''", [sql.text(batch)])?
+        rows = sql.query_as<Row>(
+            "SELECT $COLUMNS, 0 AS batch_count FROM runs r WHERE batch_id = ? AND output_path <> '' $order",
+            [sql.text(batch), sql.int(limit), sql.int(offset)],
+        )?
+    }
+    let items: Vec<Entry> = Vec.new()
+    for r in rows { items.push(entry(r)) }
+    Page { items, page_count: (total.to_u64() + PAGE_SIZE - 1) / PAGE_SIZE }
+}
+
+pub fn delete_one(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM runs WHERE id = ?", [sql.int(id)])?
+}
+
+pub fn delete_batch(batch: str) needs { sql.Db } fails { sql.Error } {
+    if !batch.is_empty() { let _ = sql.exec("DELETE FROM runs WHERE batch_id = ?", [sql.text(batch)])? }
+}
+
+pub fn clear() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM runs", [])?
+}
+
+@derive(sql.Row)
+pub struct PathRow { pub path: str }
+
+/// Cutout handoff files still referenced by history (kept at start-up).
+pub fn handoff_paths() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = Vec.new()
+    for r in sql.query_as<PathRow>("SELECT input_path AS path FROM runs WHERE input_path LIKE '%cutout-handoffs%' UNION SELECT output_path AS path FROM runs WHERE output_path LIKE '%cutout-handoffs%'", [])? {
+        out.push(r.path.clone())
+    }
+    out
+}
+
+/// The local input of a cloud task, if this machine made it.
+pub fn cloud_input(task_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<PathRow>("SELECT input_path AS path FROM runs WHERE json_extract(settings, '$$.cloudTaskId') = ? LIMIT 1", [sql.text(task_id)])?
+    if rows.len() == 0 { Option.None } else { .Some(rows[0].path.clone()) }
+}

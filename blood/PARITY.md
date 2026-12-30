@@ -171,9 +171,9 @@ Channel string in code is the command name; behaviour listed here, group in brac
 ## 3. Batch, double, custom models, settings, themes, languages
 
 ### Batch (`E/commands/batch-upscayl.ts`, `RC/main-content/index.tsx`)
-- [ ] Folder via picker or drop; output dir defaults to that folder; turns double off
+- [x] Folder via picker or drop; output dir defaults to that folder; turns double off
 - [ ] Thumbnail strip (collapsible under `xl`), "N images", Clear All, select to compare (match by stem), failed ones disabled, "Open folder" when done
-- [ ] Progress counts `Successful` lines ("Batch Upscayl In Progress:")
+- [x] Progress counts `Successful` lines ("Batch Upscayl In Progress:")
 - [ ] mkdir output; no overwrite check; errors -> "encountered some errors" notification; copy metadata for matching names; one history batch
 
 ### Double
@@ -181,8 +181,8 @@ Channel string in code is the command name; behaviour listed here, group in brac
 
 ### Model picker and custom models (`RC/sidebar/upscayl-tab/*`, `E/utils/get-models.ts`)
 - [ ] Dialog (min 744x432, resizable): search, filter All/Built-in/Custom, list, details, Before/After preview from `R/public/model-comparison/<id>/{thumbnail,before,after}.webp`, zoom dialog, Cancel/confirm
-- [ ] Custom folder must be named `models`; ids = stems of `.param`/`.bin`; else error box; reloaded at startup
-- [ ] "Imported custom model" description; link to `github.com/upscayl/custom-models`
+- [x] Custom folder must be named `models`; ids = stems of `.param`/`.bin`; else error box; reloaded at startup
+- [x] "Imported custom model" description; link to `github.com/upscayl/custom-models`
 
 ### Settings (dialog `RC/sidebar/settings-tab/`; categories Appearance, AI Models, Image Settings, System, Logs, Help)
 | Setting | Default | LS key | Notes / source |
@@ -217,7 +217,7 @@ Channel string in code is the command name; behaviour listed here, group in brac
 | Unused/hidden | | `showSidebar`, `noImageProcessing`, `dontShowCloudModal`, `news`, `showNewsModal` | do not need UI |
 
 - [ ] Every row above
-- [ ] System info block (platform, release, arch, CPU, count, GPU) (`system-info.tsx`)
+- [x] System info block (platform, release, arch, CPU, count, GPU) (`system-info.tsx`)
 - [ ] Logs: list, copy logs ("COPIED ✅" 2 s), "No logs to show" (`log-area.tsx`; `sendToTermbin` in `logs-section.tsx` is unused)
 - [ ] Help: docs link `docs.upscayl.org`, Donate `buymeacoffee.com/fossisthefuture`; MAS only: email-developer mailto
 
@@ -226,13 +226,13 @@ Channel string in code is the command name; behaviour listed here, group in brac
 - [ ] All space-separated terms must match label/group/keywords
 
 ### Themes (`RC/theme/*`, `R/styles/{themes,upscayl-theme,globals}.css`)
-- [ ] 12: Upscayl (dark, glass), Light, Dark, Claude, Rose Bloom, Catppuccin Mocha, Tokyo Night Day (light), Tokyo Night, Gruvbox, Nord, Everforest, Solarized Light (light); CSS variables -> colour tokens (convert from CSS colour spaces)
+- [x] 12: Upscayl (dark, glass), Light, Dark, Claude, Rose Bloom, Catppuccin Mocha, Tokyo Night Day (light), Tokyo Night, Gruvbox, Nord, Everforest, Solarized Light (light); CSS variables -> colour tokens (convert from CSS colour spaces)
 - [ ] Preview cards; macOS vibrancy for upscayl/light only (window bg transparent, pinned appearance)
 - [ ] Fonts `R/fonts/`, DM Sans, Bebas Neue; animated icons (`RC/animated-icons.tsx`) with static fallback
 
 ### Languages
-- [ ] 17 selectable: ar en tr ru uk ja zh es fr de vi pt ptBR(`pt-br.json`) id caVAL(`ca-val.json`) hu pl
-- [ ] `it.json`, `ms.json`, `th.json` exist but are not selectable
+- [x] 17 selectable: ar en tr ru uk ja zh es fr de vi pt ptBR(`pt-br.json`) id caVAL(`ca-val.json`) hu pl
+- [x] `it.json`, `ms.json`, `th.json` exist but are not selectable
 - [ ] Some strings are hard-coded English (history filters, model filter, "N images", "Clear All")
 
 ### Updates and telemetry

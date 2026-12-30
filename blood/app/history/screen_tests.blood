@@ -1,0 +1,55 @@
+namespace history_view
+
+fn row(id: i64, count: u64) -> history.Entry {
+    history.Entry { id, kind: "upscayl", input_path: "/i/a.png", output_path: "/o/$id.png", batch_id: if count > 0 { "b" } else { "" }, created_at: 0, batch_count: count }
+}
+
+fn items() -> Vec<history.Entry> {
+    let v: Vec<history.Entry> = Vec.new()
+    v.push(row(1, 0))
+    v.push(row(2, 3))
+    v
+}
+
+test "tabs, sort, pages and dialogs" {
+    let s = open()
+    assert s.effects.len() == 1
+    loaded(mut s, history.Page { items: items(), page_count: 3 })
+    assert !s.loading && s.items.len() == 2 && s.shots.len() == 1
+    update(mut s, .Page(2))
+    assert s.page == 2
+    loaded(mut s, history.Page { items: Vec.new(), page_count: 2 })
+    assert s.page == 1
+    update(mut s, .Sort(true))
+    assert s.page == 0 && s.loading
+    update(mut s, .Tab(CLOUD))
+    assert !s.loading
+    update(mut s, .Tab(1))
+    loaded(mut s, history.Page { items: items(), page_count: 1 })
+    update(mut s, .Open { batch: false, index: 1 })
+    assert s.batch.is_some() && s.viewer.is_none()
+    loaded_batch(mut s, history.Page { items: items(), page_count: 1 })
+    update(mut s, .Open { batch: true, index: 0 })
+    assert s.viewer.is_some()
+    update(mut s, .ChooseOriginal)
+    assert s.wants_original
+    set_original(mut s, "/other.png")
+    assert !s.wants_original
+    update(mut s, .Close)
+    assert s.viewer.is_none() && s.batch.is_some()
+    update(mut s, .Close)
+    assert s.batch.is_none()
+    update(mut s, .ConfirmClear)
+    assert !s.confirm
+    update(mut s, .AskClear)
+    update(mut s, .ConfirmClear)
+    assert !s.confirm
+}
+
+test "date and pager" {
+    assert date(0) == "01.01.1970"
+    assert date(1_783_000_000_000) == "02.07.2026"
+    assert page_numbers(0, 3).len() == 3
+    let mid = page_numbers(10, 20)
+    assert mid.len() == 7 && mid[1] == -1 && mid[3] == 10
+}

@@ -1,0 +1,152 @@
+namespace core.sdcpp_tests
+
+/// Stands in for sd-server: checks the key, logs one tile and writes the output named in the script.
+const FAKE_SERVER: str = """
+#!/usr/bin/env python3
+import sys, json, re, os, http.server
+a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+here = os.path.dirname(os.path.abspath(__file__))
+open(here + '/starts', 'a').write('x')
+open(here + '/pid', 'w').write(str(os.getpid()))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *x): pass
+    def reply(self, code, body):
+        self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(body).encode())
+    def auth(self):
+        return self.headers['Authorization'] == 'Bearer ' + a['--api-key']
+    def do_GET(self):
+        if not self.auth(): return self.reply(401, {})
+        if self.path.endswith('/scripts'): return self.reply(200, [])
+        mode = open(here + '/mode').read()
+        if mode == 'hang': return self.reply(200, {'id': '1', 'status': 'generating'})
+        if mode == 'fail': return self.reply(200, {'id': '1', 'status': 'failed', 'error': {'message': 'out of memory'}})
+        print('[INFO] vae_decode completed', flush=True)
+        self.reply(200, {'id': '1', 'status': 'completed'})
+    def do_POST(self):
+        source = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['source']
+        open(here + '/source', 'w').write(source)
+        out = json.loads(re.search(r'output_path = (.*)', source).group(1))
+        if open(here + '/mode').read() == 'ok': open(out.replace('%05d', '00000'), 'w').write('upscaled')
+        self.reply(200, {'id': '1', 'status': 'queued'})
+http.server.HTTPServer(('127.0.0.1', int(a['--listen-port'])), H).serve_forever()
+"""
+
+const TEMPLATE: str = "  dit_path = \"\"\n  vae_path = \"\"\n  input_path = \"\"\n  output_path = \"\"\n  upscale_4x = true\nimage::save(output_path, output)\n"
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(core.paths.directory(path))?
+    std.sys.write_text(path, text)?
+}
+
+fn tags(events: std.sync.Channel<core.protocol.Event>) -> str needs { std.sys.Stdio } {
+    let seen: Vec<str> = Vec.new()
+    while true {
+        let next = events.try_recv()
+        match move next {
+            .Ok(.Progress { line }) => seen.push(line.clone()),
+            .Ok(.Done { .. }) => seen.push("done"),
+            .Ok(.Error { message }) => seen.push("error:$message"),
+            .Ok(.History { .. }) => seen.push("history"),
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    std.text.join(seen, ",")
+}
+
+fn go(root: str, sd: core.sdcpp.Config, keep: u64, mut keeper: core.sdcpp.Keeper, stop_first: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let events = std.sync.Channel<core.protocol.Event>.new(0)
+    let stop = std.sync.Channel<bool>.new(1)
+    if stop_first { let _ = stop.try_send(true) }
+    let ctx = core.jobs.Context {
+        bin: "/nonexistent",
+        models_dir: "/nonexistent",
+        metadata: core.metadata.Tool { temp_root: "$root/cache" },
+        sdcpp: sd.copied(),
+    }
+    let request = core.protocol.Request {
+        input: "$root/a.png",
+        output_dir: root.clone(),
+        model: "upscayl-imagine-4x",
+        overwrite: true,
+        compression: "10",
+        keep_model_minutes: keep,
+    }
+    core.jobs.run_kept(ctx, .Upscale { request }, mut keeper, events, stop)
+    let seen = tags(events)
+    events.close_drain { move _ => {} }
+    stop.close_drain { move _ => {} }
+    seen
+}
+
+test "script settings, tile count and factor" {
+    let p = core.sdcpp.paths("/r")
+    let s = core.sdcpp.build_job_script(TEMPLATE, p, core.sdcpp.JobScript { input: "/i \"q\".png", output_pattern: "/o_%05d.png", upscale4x: false, quality: 90 })
+    assert s.contains("  input_path = \"/i \\\"q\\\".png\"\n")
+    assert s.contains("dit_path = \"/r/Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors\"")
+    assert s.contains("upscale_4x = false\nimage::save(output_path, output, quality = 90)")
+    assert core.sdcpp.factor("2") == 2 && core.sdcpp.factor("3") == 4
+    assert core.sdcpp.count_tiles(256, 256, 4) == 1
+    assert core.sdcpp.count_tiles(257, 1000, 4) == 2 * 5
+}
+
+@timeout(ms: 60000)
+test "imagine job against a fake engine: keep, fail, stop, install" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("sdcpp")?
+    defer t.close()?
+    let root: str = t.path().clone()
+    put("$root/a.png", "x")?
+
+    // Install from file:// stand-ins: a zipped fake engine, script and weights.
+    put("$root/src/build/sd-cli", "#!/bin/sh\n")?
+    put("$root/src/build/sd-server", FAKE_SERVER)?
+    put("$root/web/upscale.dgl", TEMPLATE)?
+    put("$root/web/vae/diffusion_pytorch_model.safetensors", "v")?
+    put("$root/web/transformer/diffusion_pytorch_model.safetensors", "t")?
+    let zip = std.sys.command("python3")
+    for a in ["-m", "zipfile", "-c"] { std.sys.arg(mut zip, a) }
+    std.sys.Fs.make_dir_all("$root/web/master-1266-da36a8e")?
+    std.sys.arg(mut zip, "$root/web/master-1266-da36a8e/sd-master-da36a8e-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip")
+    std.sys.arg(mut zip, "$root/src/build")
+    let _ = std.sys.Process.run(zip)?
+
+    let sd = core.sdcpp.Config {
+        root: "$root/data",
+        work_root: "$root/work",
+        engine_url: "file://$root/web",
+        script_url: "file://$root/web/upscale.dgl",
+        model_url: "file://$root/web",
+    }
+    let keeper = core.sdcpp.Keeper {}
+    defer core.sdcpp.Keeper.close(move keeper)
+    assert go(root, sd, 5, mut keeper, false).starts_with("error:Upscayl Imagine is not installed")
+    assert !std.sys.Fs.exists("$root/data")?
+
+    let bin = "$root/data/engine/build"
+    put("$bin/mode", "ok")?
+    sd.allow_download = true
+    let first = go(root, sd, 5, mut keeper, false)
+    std.sys.Stdio.eprintln(first)
+    assert first.contains("99.00%,done,history")
+    assert std.sys.Fs.read_text("$root/a_upscayl_4x_upscayl-imagine-4x.png")? == "upscaled"
+    assert std.sys.Fs.read_text("$bin/source")?.contains("quality = 90")
+    assert std.sys.Fs.list("$root/work")?.len() == 0
+
+    // Kept loaded: no second start. Keep 0 kills it.
+    assert go(root, sd, 0, mut keeper, false).contains("done")
+    assert std.sys.Fs.read_text("$bin/starts")? == "x"
+    let pid = std.sys.Fs.read_text("$bin/pid")?
+    assert !std.sys.Fs.exists("/proc/$pid/cmdline")? || std.sys.Fs.read_text("/proc/$pid/cmdline")?.is_empty()
+
+    put("$bin/mode", "fail")?
+    let failed = go(root, sd, 5, mut keeper, false)
+    assert failed.starts_with("error:Upscayl Imagine failed. out of memory")
+    assert keeper.server is .None
+
+    put("$bin/mode", "hang")?
+    assert go(root, sd, 5, mut keeper, true) == ""
+    assert keeper.server is .None
+    }
+}

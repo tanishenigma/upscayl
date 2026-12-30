@@ -1,0 +1,183 @@
+/// Cloud panel state and pure update. Requests are queued in `effects`; the
+/// worker in work.blood runs them. See WIRING.md.
+namespace upscayl.cloud
+
+@derive(Copy, Eq) pub enum Msg {
+    Login,
+    Logout,
+    Model(u64),
+    Face(u64),
+    Detail(u64),
+    Upload,
+    StopWaiting,
+    History,
+    More,
+    Download(u64),
+    OpenPage(u64),
+}
+
+pub const TIERS: [str; 3] = ["off", "pro", "max"]
+pub const PAGES: [str; 3] = ["/dashboard", "/account", "/pricing"]
+
+pub enum Request {
+    Restore,
+    Login,
+    Logout,
+    Refresh,
+    Upload { job: core.cloud.Job },
+    History { cursor: Option<core.cloud.Cursor> },
+    Download { task: str, index: u64, dir: str },
+    Open { page: str },
+}
+
+pub enum Reply {
+    Session { signed_in: bool, email: str, secure: bool },
+    Account { account: core.cloud.Account },
+    Uploaded { done: core.cloud.Done },
+    History { page: core.cloud.Page, first: bool },
+    Saved { path: str },
+    Failed { message: str },
+    /// The request is over, whatever the outcome.
+    Idle,
+}
+
+/// The image the main window has selected; set by the wiring.
+pub struct Input {
+    image: str = "",
+    width: u64 = 0,
+    height: u64 = 0,
+    output_dir: str = "",
+    scale: str = "4",
+    save_as: str = "png",
+    compression: str = "0",
+    overwrite: bool = false,
+}
+
+pub struct State {
+    input: Input = Input {},
+    signed_in: bool = false,
+    secure: bool = true,
+    email: str = "",
+    credits: Option<f64> = Option.None,
+    plan: str = "",
+    can_enhance: bool = false,
+    max_megapixels: f64 = 16.0,
+    model: u64 = 0,
+    face: u64 = 0,
+    detail: u64 = 0,
+    busy: bool = false,
+    uploading: bool = false,
+    progress: str = "",
+    message: str = "",
+    items: Vec<core.cloud.Item> = Vec.new(),
+    next: Option<core.cloud.Cursor> = Option.None,
+    effects: std.VecDeque<Request> = std.VecDeque.new(),
+    /// Set by StopWaiting; the loop forwards it to the stop channel.
+    stop: bool = false,
+}
+
+fn start(mut s: State, move r: Request) {
+    s.busy = true
+    s.message = ""
+    s.effects.push_back(r)
+}
+
+/// Credits the current selection would cost; 0 while the size is unknown.
+pub fn cost(s: State) -> u64 {
+    if s.input.width == 0 { return 0 }
+    let models = core.cloud.model_ids()
+    let scale = std.num.parse_u64(s.input.scale) catch { _ => 4u64 }
+    core.cloud.image_credits(s.input.width, s.input.height, scale, models[s.model], s.max_megapixels, tier(s, s.face), tier(s, s.detail))
+}
+
+fn tier(s: State, i: u64) -> str { if s.can_enhance && i < 3 { TIERS[i].clone() } else { "off" } }
+
+pub fn job(s: State) -> core.cloud.Job {
+    let models = core.cloud.model_ids()
+    core.cloud.Job {
+        image: s.input.image.clone(), output_dir: s.input.output_dir.clone(), model: models[s.model].clone(),
+        scale: s.input.scale.clone(), save_as: s.input.save_as.clone(), compression: s.input.compression.clone(),
+        overwrite: s.input.overwrite, face: tier(s, s.face), detail: tier(s, s.detail),
+    }
+}
+
+pub fn update(mut s: State, msg: Msg) {
+    if msg is .StopWaiting {
+        s.stop = s.busy
+        return
+    }
+    match msg {
+        .Model(i) => { if i < 12 { s.model = i } }
+        .Face(i) => { if s.can_enhance && i < 3 { s.face = i } }
+        .Detail(i) => { if s.can_enhance && i < 3 { s.detail = i } }
+        _ => {}
+    }
+    if s.busy { return }
+    match msg {
+        .Login => start(mut s, .Login),
+        .Logout => start(mut s, .Logout),
+        .Upload => {
+            if s.input.image.is_empty() {
+                s.message = "Please select an image to upscale"
+            } else {
+                s.uploading = true
+                s.progress = ""
+                let j = job(s)
+                start(mut s, .Upload { job: j })
+            }
+        }
+        .History => start(mut s, .History { cursor: Option.None }),
+        .More => {
+            if s.next is .Some(c) {
+                let cursor = core.cloud.Cursor { created: c.created.clone(), name: c.name.clone() }
+                start(mut s, .History { cursor: .Some(cursor) })
+            }
+        }
+        .Download(i) => {
+            if i < s.items.len() && !s.items[i].result.is_empty() {
+                let r = Request.Download { task: s.items[i].task.clone(), index: s.items[i].index, dir: s.input.output_dir.clone() }
+                start(mut s, r)
+            }
+        }
+        .OpenPage(i) => { if i < 3 { start(mut s, .Open { page: PAGES[i].clone() }) } }
+        _ => {}
+    }
+}
+
+pub fn apply(mut s: State, move r: Reply) {
+    match move r {
+        .Session { signed_in, email, secure } => {
+            s.signed_in = signed_in
+            s.email = email
+            s.secure = secure
+            if !signed_in {
+                s.credits = Option.None
+                s.plan = ""
+                s.can_enhance = false
+                s.items.clear()
+                s.next = Option.None
+            }
+        }
+        .Account { account } => {
+            s.credits = account.credits
+            s.plan = account.plan_status.clone()
+            s.can_enhance = account.pricing.can_enhance
+            s.max_megapixels = account.pricing.max_megapixels
+        }
+        .Uploaded { done } => s.message = "Saved ${done.output}",
+        .History { page, first } => {
+            if first { s.items.clear() }
+            let core.cloud.Page { items, next } = move page
+            for item in move items { s.items.push(move item) }
+            s.next = next
+        }
+        .Saved { path } => s.message = "Saved $path",
+        .Failed { message } => s.message = message,
+        .Idle => {
+            s.busy = false
+            s.uploading = false
+            s.stop = false
+            s.progress = ""
+        }
+    }
+}

@@ -1,0 +1,125 @@
+/// Downloads with the system curl and unzip.
+namespace core.sdcpp
+
+/// Stop is signalled once, so the answer is remembered here.
+pub struct Cancel { stopped: bool = false }
+
+pub fn Cancel.check(mut c: Cancel, stop: std.sync.Channel<bool>) -> bool {
+    if !c.stopped && core.engine.stop_requested(stop) { c.stopped = true }
+    c.stopped
+}
+
+pub fn missing(c: Config, p: Paths) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let want: Vec<(str, str)> = Vec.new()
+    if !exists(p.script) { want.push((c.script_url.clone(), p.script.clone())) }
+    if !exists(p.vae) { want.push(("${c.model_url}/vae/$WEIGHTS", p.vae.clone())) }
+    if !exists(p.transformer) { want.push(("${c.model_url}/transformer/$WEIGHTS", p.transformer.clone())) }
+    want
+}
+
+pub fn ensure_installed(c: Config, p: Paths, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>, mut cancel: Cancel)
+    needs { std.sys.Fs, std.sys.Process } fails { SdError } {
+    let want = missing(c, p)
+    let engine = find(p.engine, "sd-cli")
+    if engine is .Some(_) && want.is_empty() { return }
+    if !c.allow_download {
+        fail SdError { message: "Upscayl Imagine is not installed. It needs about 8 GB of downloads (10 GB of free disk space, 16 GB of memory recommended)." }
+    }
+    if engine is .None {
+        let zip_name = "sd-master-$ENGINE_COMMIT-bin-$ENGINE_SYSTEM.zip"
+        let zip = "${p.root}/$zip_name"
+        download("${c.engine_url}/$ENGINE_TAG/$zip_name", zip, events, stop, mut cancel)?
+        if cancel.stopped { return }
+        unzip(zip, p.engine)?
+        match find(p.engine, "sd-cli") {
+            .Some(cli) => make_executable(cli)?,
+            .None => fail SdError { message: "Could not unzip the engine." },
+        }
+    }
+    for i in 0u64..want.len() {
+        let (url, file) = (want[i].0.clone(), want[i].1.clone())
+        download(url, file, events, stop, mut cancel)?
+        if cancel.stopped { return }
+    }
+}
+
+fn unzip(zip: str, into: str) needs { std.sys.Fs, std.sys.Process } fails { SdError } {
+    let cmd = std.sys.command("unzip")
+    for a in ["-o", "-q"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, zip)
+    std.sys.arg(mut cmd, "-d")
+    std.sys.arg(mut cmd, into)
+    try {
+        std.sys.Fs.make_dir_all(into)?
+        let _ = std.sys.Process.run(cmd)?
+        std.sys.Fs.remove(zip)?
+    } catch { _ => fail SdError { message: "Could not unzip the engine." } }
+}
+
+pub fn make_executable(path: str) needs { std.sys.Process } fails { SdError } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, path)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch { _ => fail SdError { message: "Could not make $path executable." } }
+}
+
+/// The last `NN.N%` in a chunk of curl's progress bar, as a whole percent.
+fn percent_of(chunk: str) -> str {
+    let found = ""
+    for word in chunk.replace("\r", " ").split(" ") {
+        if word.ends_with("%") && word.len() > 1 {
+            let number = word.replace("%", "").split(".")
+            if number.len() > 0 { found = "${number[0]}%" }
+        }
+    }
+    found
+}
+
+pub fn download(url: str, file: str, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>, mut cancel: Cancel)
+    needs { std.sys.Fs, std.sys.Process } fails { SdError } {
+    let part = "$file.part"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+        let cmd = std.sys.command("curl")
+        for a in ["-f", "-L", "--progress-bar", "-o"] { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, part)
+        std.sys.arg(mut cmd, url)
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Null
+        opts.stdout = .Null
+        let child = std.sys.spawn_io(cmd, opts)?
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let shown = ""
+        while true {
+            if cancel.check(stop) { break }
+            chunk.clear()
+            let n = try {
+                child.read_stderr_within(mut chunk, 100_000_000)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                e => {
+                    child.abort()
+                    fail e
+                },
+            }
+            if n == 0 { break }
+            let percent = percent_of(try { chunk.to_str()? } catch { _ => "" })
+            if !percent.is_empty() && percent != shown {
+                shown = percent.clone()
+                core.engine.emit(events, .Progress { line: percent })
+            }
+        }
+        if cancel.stopped {
+            child.abort()
+        } else if child.wait()? != (std.sys.Exit.Code { code: 0 }) {
+            fail SdError { message: "Download failed: $url" }
+        } else {
+            std.sys.Fs.rename(part, file)?
+        }
+    } catch {
+        SdError { message } => fail SdError { message: message.clone() },
+        _ => fail SdError { message: "Download failed: $url" },
+    }
+}

@@ -1,0 +1,99 @@
+namespace history
+
+fn run(kind: str, input: str, output: str) -> NewRun {
+    NewRun { kind: kind.clone(), input_path: input.clone(), output_path: output.clone(), model: "upscayl-standard-4x", scale: "4" }
+}
+
+fn checks(dir: str) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno } {
+    migrate()?
+    migrate()?
+    assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 1
+    assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+    std.sys.Fs.make_dir_all("$dir/in")?
+    std.sys.Fs.make_dir_all("$dir/out")?
+    for n in ["a.png", "b.jpg", "c.png", "note.txt"] { std.sys.Fs.write_atomic("$dir/in/$n", std.bytes.of_str("abc"))? }
+    // c has no output; formats differ for b.
+    for n in ["a.png", "b.png"] { std.sys.Fs.write_atomic("$dir/out/$n", std.bytes.of_str("x"))? }
+    assert sha256_file("$dir/in/a.png")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    assert record(run("upscayl", "$dir/in/a.png", "/o/1.png"), 100)? == 1
+    assert record(run("remove-background", "$dir/in/a.png", "/o/2.png"), 200)? == 1
+    assert record(run("batch-upscayl", "$dir/in", "$dir/out"), 300)? == 2
+    let all = page(.All, false, 0, "")?
+    assert all.page_count == 1 && all.items.len() == 3
+    assert all.items[0].batch_count == 2 && all.items[2].output_path == "/o/1.png"
+    let batch = all.items[0].batch_id.clone()
+    assert batch.len() == 36
+    assert page(.All, true, 0, batch)?.items.len() == 2
+    assert page(.Batch, false, 0, "")?.items.len() == 1
+    assert page(.Upscayl, false, 0, "")?.items.len() == 2
+    assert page(.RemoveBackground, false, 0, "")?.items[0].kind == "remove-background"
+    assert page(.All, true, 0, "")?.items[0].output_path == "/o/1.png"
+    // same output: updated in place
+    let id = page(.All, true, 0, "")?.items[0].id
+    assert record(run("double-upscayl", "$dir/in/c.png", "/o/1.png"), 400)? == 1
+    let first = page(.All, false, 0, "")?
+    assert first.items[0].id == id && first.items[0].kind == "double-upscayl"
+    delete_one(id)?
+    delete_batch(batch)?
+    delete_batch("")?
+    assert page(.All, false, 0, "")?.items.len() == 1
+    for i in 0..45u64 { record(run("upscayl", "$dir/in/a.png", "/o/p$i.png"), 1000 + i.to_i64())? }
+    let p = page(.All, false, 2, "")?
+    assert p.page_count == 3 && p.items.len() == 6
+    assert handoff_paths()?.len() == 0
+    record(NewRun { kind: "upscayl", input_path: "$dir/in/a.png", output_path: "/o/cutout-handoffs/h.png", cloud_task_id: "t1" }, 1)?
+    assert handoff_paths()?.len() == 1
+    assert cloud_input("t1")?.is_some() && cloud_input("nope")?.is_none()
+    clear()?
+    assert page(.All, false, 0, "")?.items.len() == 0
+    // files are never touched
+    assert std.sys.Fs.exists("$dir/in/a.png")? && std.sys.Fs.exists("$dir/out/b.png")?
+}
+
+fn open_checks(dir: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.os.Errno } {
+    provide { sql.sqlite.Open("$dir/history.db", .{}) } { checks(dir)? }
+}
+
+test "database: record, page, filter, delete" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("upl-history")?
+        let dir = "${tmp.path()}"
+        try { open_checks(dir)? } catch { _ => assert false }
+        tmp.close()?
+    }
+}
+
+test "folders" {
+    assert default_folder(Option.None, "/h") == "/h/.local/share/upscayl"
+    assert default_folder(.Some("rel"), "/h") == "/h/.local/share/upscayl"
+    assert folder(.Some("/x"), .Some("/d"), "/h") == "/x"
+    assert folder(.Some(""), .Some("/d"), "/h") == "/d/upscayl"
+}
+
+fn thumb_checks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let path = "$dir/big.png"
+    let img = image.Image { w: 1600, h: 400, pixels: Vec.filled<u8>(1600 * 400 * 4, 200u8) }
+    let png = image.png_encode(img)?
+    std.sys.Fs.write_atomic(path, png)?
+    let c = Cache {}
+    let t = thumbnail(mut c, path).unwrap_or(Thumb {})
+    assert t.w == 768 && t.h == 192 && t.full_w == 1600
+    let _ = thumbnail(mut c, path)
+    assert c.len() == 1
+    assert thumbnail(mut c, "$dir/nope.png").is_none()
+    // 2x1: orientation 6 turns it into 1x2, left pixel on top
+    let px: Vec<u8> = Vec.filled<u8>(8, 1u8)
+    for i in 4..8u64 { px[i] = 2u8 }
+    let (out, w, h) = orient(px.view_of(), 2, 1, 6)
+    assert w == 1 && h == 2 && out[0] == 1u8 && out[4] == 2u8
+
+}
+
+test "thumbnail: size, orientation, cache, missing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("upl-thumb")?
+        try { thumb_checks("${tmp.path()}")? } catch { _ => assert false }
+        tmp.close()?
+    }
+}

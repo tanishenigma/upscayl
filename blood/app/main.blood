@@ -1,5 +1,6 @@
 /// usage: upscayl [--image FILE] [--drop PATH] [--output DIR] [--run]
 ///                [--models] [--double] [--stop-after PCT]
+///                [--folder DIR] [--settings N] [--languages] [--lang CODE] [--theme ID]
 ///                [--shot OUT.png [--size WxH] [--split R] [--shot-at PCT]]
 /// `--shot` renders headless, drives the job to the end and exits.
 namespace upscayl
@@ -7,6 +8,12 @@ namespace upscayl
 pub struct Options {
     image: str = "",
     drop: str = "",
+    folder: str = "",
+    lang: str = "",
+    theme: str = "",
+    /// Settings category to open, or -1.
+    category: f64 = -1.0,
+    languages: bool = false,
     output: str = "",
     run: bool = false,
     shot: str = "",
@@ -26,11 +33,12 @@ pub struct Paths {
 }
 
 struct Links {
-    pick: std.sync.Channel<bool>,
+    pick: std.sync.Channel<Ask>,
     picked: std.sync.Channel<PickReply>,
     load: std.sync.Channel<LoadRequest>,
     loaded: std.sync.Channel<Loaded>,
-    jobs: std.sync.Channel<core.protocol.Command>,
+    jobs: std.sync.Channel<Job>,
+    open: std.sync.Channel<str>,
     events: std.sync.Channel<core.protocol.Event>,
     finished: std.sync.Channel<bool>,
     stop: std.sync.Channel<bool>,
@@ -45,6 +53,8 @@ struct Loop {
     picker: u64 = 0,
     picking: bool = false,
     preview: Vec<ui.ImageId> = Vec.new(),
+    /// Art keys asked for and not yet back.
+    asked: Map<str, bool> = Map.new(),
 }
 
 fn options(args: Vec<str>) -> Options {
@@ -56,11 +66,16 @@ fn options(args: Vec<str>) -> Options {
         i += 1
         if a == "--run" { o.run = true; continue }
         if a == "--models" { o.models = true; continue }
+        if a == "--languages" { o.languages = true; continue }
         if a == "--double" { o.double = true; continue }
         if next.is_empty() { continue }
         i += 1
         if a == "--image" { o.image = next.clone() }
         if a == "--drop" { o.drop = next.clone() }
+        if a == "--folder" { o.folder = next.clone() }
+        if a == "--lang" { o.lang = next.clone() }
+        if a == "--theme" { o.theme = next.clone() }
+        if a == "--settings" { o.category = std.num.parse_f64(next) ?? -1.0 }
         if a == "--output" { o.output = next.clone() }
         if a == "--shot" { o.shot = next.clone() }
         if a == "--split" { o.split = (std.num.parse_f64(next) ?? -1.0).to_f32() }
@@ -168,16 +183,24 @@ fn run(move o: Options) -> u8
     if !headless { let _ = sh.set_min_size(760.0, 640.0) }
 
     let links = Links {
-        pick: std.sync.Channel<bool>.new(1),
+        pick: std.sync.Channel<Ask>.new(1),
         picked: std.sync.Channel<PickReply>.new(0),
         load: std.sync.Channel<LoadRequest>.new(0),
         loaded: std.sync.Channel<Loaded>.new(0),
-        jobs: std.sync.Channel<core.protocol.Command>.new(0),
+        jobs: std.sync.Channel<Job>.new(0),
+        open: std.sync.Channel<str>.new(0),
         events: std.sync.Channel<core.protocol.Event>.new(0),
         finished: std.sync.Channel<bool>.new(0),
         stop: std.sync.Channel<bool>.new(1),
     }
-    let state = State { settings: move settings }
+    let state = State { settings: move settings, root: p.root.clone() }
+    if !o.lang.is_empty() { state.settings.language = o.lang.clone() }
+    if !o.theme.is_empty() { state.settings.theme = o.theme.clone() }
+    state.tr = core.i18n.load("${p.root}/renderer/locales", state.settings.language)
+    state.system = system_info()
+    reload_custom(mut state)
+    sync_drafts(mut state)
+    for family in register_fonts(mut sh) { state.logs.push("Font not found: $family") }
     if state.settings.rememberOutputFolder {
         if state.settings.savedOutputPath is .Some(dir) { state.output_dir = dir.clone() }
     }
@@ -189,6 +212,7 @@ fn run(move o: Options) -> u8
         let picker = fork { pick_worker(exe, links.pick, links.picked) }
         let loader = fork { load_worker(temp, links.load, links.loaded) }
         let jobber = fork { job_worker(ctx, links.jobs, links.events, links.finished, links.stop) }
+        let opener = fork { open_worker(links.open) }
         code = window_loop(mut sh, mut app, o, links, p)
 
         // Stop whatever is still running so the joins below return.
@@ -199,11 +223,14 @@ fn run(move o: Options) -> u8
         links.pick.close()
         links.load.close()
         links.jobs.close()
+        links.open.close()
         picker.join_ok()
         loader.join_ok()
         jobber.join_ok()
+        opener.join_ok()
     }
-    let Links { pick, picked, load, loaded, jobs, events, finished, stop } = move links
+    let Links { pick, picked, load, loaded, jobs, open, events, finished, stop } = move links
+    open.close_drain { move _ => {} }
     pick.close_drain { move _ => {} }
     picked.close_drain { move _ => {} }
     load.close_drain { move _ => {} }
@@ -229,48 +256,92 @@ fn save(s: State, path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-fn perform(mut app: Loop, links: Links, p: Paths) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+fn perform(mut sh: ui.Window, mut app: Loop, links: Links, p: Paths) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     while true {
         let next = app.state.effects.pop_front()
         let .Some(effect) = move next else { break }
         match move effect {
-            .PickImage => ask(mut app, links, false),
-            .PickFolder => ask(mut app, links, true),
+            .PickImage => ask(mut app, links, .Image),
+            .PickBatch => ask(mut app, links, .Batch),
+            .PickFolder => ask(mut app, links, .Output),
+            .PickModels => ask(mut app, links, .Models),
+            .PickHistory => ask(mut app, links, .History),
             .Load { path } => {
                 let _ = links.load.try_send(LoadRequest { path: path.clone(), generation: app.state.generation, result: false })
                 app.loads += 1
             }
             .Start => {
-                let input = match app.state.image {
-                    .Some(i) => i.path.clone(),
-                    .None => "",
+                let input = match app.state.batch {
+                    .Some(b) => b.folder.clone(),
+                    .None => match app.state.image {
+                        .Some(i) => i.path.clone(),
+                        .None => "",
+                    },
                 }
                 // A stop left over from the last job must not cancel this one.
                 let _ = links.stop.try_recv()
                 app.output = ""
                 app.state.settings.userStats.lastUsedAt = ui.WindowHost.now_ns() / 1_000_000
                 std.sys.Stdio.eprintln("upscayl ${input}")
-                let _ = links.jobs.try_send(command(app.state, input))
+                let _ = links.jobs.try_send(Job {
+                    command: command(app.state, input),
+                    custom_models: app.state.settings.customModelsPath.clone(),
+                    quiet: app.state.settings.turnOffNotifications,
+                })
             }
             .Stop => {
                 let _ = links.stop.try_send(true)
             }
             .Save => save(app.state, p.settings),
+            .Language => app.state.tr = core.i18n.load("${p.root}/renderer/locales", app.state.settings.language),
+            .Copy => {
+                let _ = sh.clipboard_write(std.text.join(app.state.logs.clone(), "\n"))
+            }
+            .Open { target } => {
+                let _ = links.open.try_send(target.clone())
+            }
         }
     }
 }
 
-fn ask(mut app: Loop, links: Links, folder: bool) {
+fn ask(mut app: Loop, links: Links, what: Ask) {
     if !app.picking {
         app.picking = true
         app.picker = 0
-        let _ = links.pick.try_send(folder)
+        let _ = links.pick.try_send(what)
     }
+}
+
+/// Requests the thumbnails and previews the screen shows and drops the rest.
+fn art_requests(mut app: Loop, links: Links) {
+    let want = wanted(app.state)
+    let keep: Map<str, Art> = Map.new()
+    for w in want {
+        let key = art_key(w.path, w.side)
+        match app.state.art.lookup(key) {
+            .Some(a) => keep.insert(key.clone(), a),
+            .None => {
+                if !app.asked.contains(key) {
+                    app.asked.insert(key.clone(), true)
+                    let _ = links.load.try_send(LoadRequest { path: w.path.clone(), generation: 0, result: false, side: w.side, key: key.clone() })
+                    app.loads += 1
+                }
+            }
+        }
+    }
+    app.state.art = move keep
 }
 
 /// Uploads a decoded preview, or drops it if the input changed meanwhile.
 fn loaded(mut sh: ui.Window, mut app: Loop, move l: Loaded) needs { ui.WindowHost } {
     app.loads -= 1
+    if !l.key.is_empty() {
+        app.asked.remove(l.key)
+        let id = if l.pixels.len() > 0 { sh.upload_image(l.pixels.view_of(), l.pw, l.ph) } else { ui.ImageId.none() }
+        if !id.is_none() { app.preview.push(id) }
+        app.state.art.insert(l.key.clone(), Art { id, w: l.w, h: l.h })
+        return
+    }
     if l.generation != app.state.generation { return }
     if !l.result { app.state.loading = false }
     let id = if l.pixels.len() > 0 { sh.upload_image(l.pixels.view_of(), l.pw, l.ph) } else { ui.ImageId.none() }
@@ -303,15 +374,7 @@ fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
                 if !picked.error.is_empty() {
                     app.state.toast = picked.error.clone()
                 } else if !picked.path.is_empty() {
-                    if !picked.folder {
-                        open_image(mut app.state, picked.path)
-                    } else {
-                        app.state.output_dir = picked.path.clone()
-                        if app.state.settings.rememberOutputFolder {
-                            app.state.settings.savedOutputPath = .Some(picked.path.clone())
-                            app.state.effects.push_back(.Save)
-                        }
-                    }
+                    chosen(mut app.state, picked.ask, picked.path)
                 }
             },
             .Err(_) => break,
@@ -332,7 +395,10 @@ fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
     while true {
         let next = links.events.try_recv()
         match move next {
-            .Ok(.Log { line }) => std.sys.Stdio.eprintln(line),
+            .Ok(.Log { line }) => {
+                std.sys.Stdio.eprintln(line)
+                app.state.logs.push(line.clone())
+            }
             .Ok(.Notify { title, body }) => notify(title, body),
             .Ok(e) => {
                 changed = true
@@ -351,11 +417,24 @@ fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
         app.state.stopping = false
         app.state.status = ""
         app.state.percent = ""
-        if stopped {
+        if app.state.batch.is_some() {
+            if stopped {
+                app.state.toast = "Upscayl stopped"
+            } else if !app.output.is_empty() {
+                let outputs = core.files.images_in(app.output)
+                batch_done(mut app.state, app.output, outputs)
+                // Results may replace files already on screen.
+                app.state.art = Map.new()
+                app.state.settings.userStats.batchUpscayls += 1
+                app.state.effects.push_back(.Save)
+            }
+        } else if stopped {
             app.state.toast = "Upscayl stopped"
         } else if !app.output.is_empty() {
             core.settings.finished(mut app.state.settings.userStats, ui.WindowHost.now_ns() / 1_000_000)
             app.state.settings.userStats.totalUpscayls += 1
+            if app.state.settings.doubleUpscayl { app.state.settings.userStats.doubleUpscayls += 1 }
+            else { app.state.settings.userStats.imageUpscayls += 1 }
             app.state.effects.push_back(.Save)
             let _ = links.load.try_send(LoadRequest { path: app.output.clone(), generation: app.state.generation, result: true })
             app.loads += 1
@@ -388,7 +467,9 @@ fn busy(app: Loop) -> bool { app.loads > 0 || app.state.running || app.state.eff
 fn collect(mut sh: ui.Window, mut app: Loop) needs { ui.WindowHost } {
     let keep: Vec<ui.ImageId> = Vec.new()
     for id in app.preview {
-        let used = (app.state.image is .Some(i) && i.id.raw == id.raw) || (app.state.result is .Some(r) && r.id.raw == id.raw)
+        let art = false
+        for a in app.state.art.values() { if a.id.raw == id.raw { art = true } }
+        let used = art || (app.state.image is .Some(i) && i.id.raw == id.raw) || (app.state.result is .Some(r) && r.id.raw == id.raw)
         if used { keep.push(id) } else { sh.release_image(id) }
     }
     app.preview = move keep
@@ -407,13 +488,20 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
     if !o.drop.is_empty() { dropped(mut app.state, o.drop) }
     // After the input, which defaults the folder to its own.
     if !o.output.is_empty() { app.state.output_dir = o.output.clone() }
-    if o.models { app.state.models_open = true }
+    if !o.folder.is_empty() { dropped(mut app.state, o.folder) }
+    if !o.output.is_empty() { app.state.output_dir = o.output.clone() }
+    if o.models { update(mut app.state, .ToggleModels) }
+    if o.category >= 0.0 {
+        update(mut app.state, .ToggleSettings)
+        app.state.category = o.category.to_u64()
+        app.state.languages_open = o.languages
+    }
     let want_run = o.run
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let open = true
     let settled = 0u64
     while open {
-        perform(mut app, links, p)
+        perform(mut sh, mut app, links, p)
         if headless {
             try { std.tasks.sleep(std.time.millis(16))? } catch { _ => break }
         } else {
@@ -431,12 +519,14 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
                 _ => {}
             }
         }
-        if want_run && app.loads == 0 && app.state.image.is_some() {
+        art_requests(mut app, links)
+        if want_run && app.loads == 0 && (app.state.image.is_some() || app.state.batch.is_some()) {
             want_run = false
             update(mut app.state, .Action)
             changed = true
         }
-        perform(mut app, links, p)
+        perform(mut sh, mut app, links, p)
+        art_requests(mut app, links)
         collect(mut sh, mut app)
         if changed { w.invalidate() }
         w.input_with(mut app.state, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, on)
@@ -467,5 +557,97 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
 /// A file or folder dropped on the window.
 fn dropped(mut s: State, path: str) needs { std.sys.Fs } {
     let dir = try { std.sys.Fs.list(path)?; true } catch { _ => false }
-    if dir { s.toast = "Batch folders are not ported yet" } else { open_image(mut s, path) }
+    if dir { open_folder(mut s, path, core.files.images_in(path)) } else { open_image(mut s, path) }
+}
+
+/// A path came back from the chooser.
+fn chosen(mut s: State, what: Ask, path: str) needs { std.sys.Fs } {
+    match what {
+        .Image => open_image(mut s, path),
+        .Batch => open_folder(mut s, path, core.files.images_in(path)),
+        .Output => {
+            s.output_dir = path.clone()
+            if s.settings.rememberOutputFolder {
+                s.settings.savedOutputPath = .Some(path.clone())
+                s.effects.push_back(.Save)
+            }
+        }
+        .Models => choose_models(mut s, path),
+        .History => {
+            s.settings.historyFolder = .Some(path.clone())
+            s.effects.push_back(.Save)
+        }
+    }
+}
+
+const BAD_MODELS: str = "The selected folder does not contain valid model files. Make sure you select the folder that ONLY contains '.param' and '.bin' files."
+
+/// custom-models-select.ts, but a folder that fails is not saved.
+pub fn choose_models(mut s: State, path: str) needs { std.sys.Fs } {
+    if !core.models.is_models_folder(path) {
+        s.toast = "Please make sure that the folder name is 'models' and nothing else."
+        return
+    }
+    try {
+        s.custom = core.models.scan(path)?
+        s.settings.customModelsPath = .Some(path.clone())
+        s.effects.push_back(.Save)
+    } catch {
+        _ => s.toast = BAD_MODELS.clone(),
+    }
+}
+
+/// The stored folder, read again at start.
+pub fn reload_custom(mut s: State) needs { std.sys.Fs } {
+    let path = match s.settings.customModelsPath {
+        .Some(c) => c.clone(),
+        .None => return,
+    }
+    if !core.models.is_models_folder(path) { return }
+    try {
+        s.custom = core.models.scan(path)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn system_info() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let v: Vec<str> = Vec.new()
+    v.push("Platform: linux")
+    let release = read_or_empty("/proc/sys/kernel/osrelease")
+    let arch = read_or_empty("/proc/sys/kernel/arch")
+    v.push("Release: ${first_line(release)}")
+    v.push("Arch: ${first_line(arch)}")
+    let model = ""
+    let cores = 0u64
+    for line in read_or_empty("/proc/cpuinfo").split("\n") {
+        if line.starts_with("model name") {
+            cores += 1
+            let at = try { line.find(": ")? } catch { _ => 0u64 }
+            model = line[at + 2..line.len()].clone()
+        }
+    }
+    v.push("CPU: $model")
+    v.push("CPU count: $cores")
+    try {
+        let out = std.sys.Process.run(std.sys.command("lspci"))?
+        for line in out.stdout.split("\n") {
+            if line.contains("VGA") || line.contains("3D controller") {
+                let at = try { line.find(": ")? } catch { _ => 0u64 }
+                v.push("GPU: ${line[at + 2..line.len()]}")
+            }
+        }
+    } catch {
+        _ => {},
+    }
+    v
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+fn first_line(text: str) -> str {
+    let parts = text.split("\n")
+    if parts.is_empty() { "" } else { parts[0].clone() }
 }

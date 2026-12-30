@@ -1,0 +1,240 @@
+/// The `withoutbg-mnn` client (electron/utils/remove-background.ts).
+/// Blocking: run on a forked task, send on `stop` to cancel.
+namespace core.cutout.engine
+
+pub struct Install { bin: str, model: str }
+
+pub enum Event {
+    /// `loading-model`, `removing-background` or `saving`.
+    Progress { stage: str },
+    Done { output: str, width: u64, height: u64 },
+    Failed { message: str },
+    Cancelled,
+}
+
+pub const NOT_INSTALLED: str = "The local background-removal engine is not installed yet. Build or stage the WithoutBG MNN binary and model, then restart Upscayl."
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.path.normalize(path))?.kind is .File } catch { _ => false }
+}
+
+fn first_file(candidates: Vec<str>) -> str needs { std.sys.Fs } {
+    for c in candidates {
+        if is_file(c) { return c.clone() }
+    }
+    ""
+}
+
+/// Resource roots in search order: `WITHOUTBG_ROOT`, `<repo>/resources/withoutbg`,
+/// `<repo>/../unbackground/withoutbg-mnn`.
+pub fn roots(env_root: str, repo: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    if !env_root.is_empty() { v.push(env_root.clone()) }
+    v.push("$repo/resources/withoutbg")
+    v.push("$repo/../unbackground/withoutbg-mnn")
+    v
+}
+
+/// `.None` unless both the binary and the model exist. `platform` is Node's, e.g. `linux-x64`.
+pub fn find(search: Vec<str>, platform: str) -> Option<Install> needs { std.sys.Fs } {
+    let bins: Vec<str> = Vec.new()
+    let models: Vec<str> = Vec.new()
+    for r in search {
+        bins.push("$r/native/$platform/withoutbg-mnn")
+        bins.push("$r/bin/withoutbg-mnn")
+        bins.push("$r/withoutbg-mnn")
+        bins.push("$r/build/native/withoutbg-mnn")
+        bins.push("$r/build-make/native/withoutbg-mnn")
+        models.push("$r/models/withoutbg.mnn")
+        models.push("$r/withoutbg.mnn")
+        models.push("$r/assets/withoutbg.mnn")
+    }
+    let bin = first_file(bins)
+    let model = first_file(models)
+    if bin.is_empty() || model.is_empty() { return .None }
+    .Some(Install { bin: move bin, model: move model })
+}
+
+/// `$XDG_DATA_HOME|~/.local/share` + `/upscayl/remove-background`.
+pub fn output_dir(data_home: str) -> str { "$data_home/upscayl/remove-background" }
+
+pub fn output_path(dir: str) -> str needs { std.sys.Random } {
+    let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+    "$dir/upscayl-without-background-$id.png"
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    try {
+        match v.get(key)? {
+            .Str { value } => value.clone(),
+            _ => "",
+        }
+    } catch { _ => "" }
+}
+
+fn number(v: std.json.Value, key: str) -> u64 {
+    try {
+        match v.get(key)? {
+            .Number { value } => std.num.parse_u64(value.text) catch { _ => 0u64 },
+            _ => 0u64,
+        }
+    } catch { _ => 0u64 }
+}
+
+fn code_of(v: std.json.Value) -> str {
+    try {
+        match v.get("code")? {
+            .Number { value } => value.text.clone(),
+            .Str { value } => value.clone(),
+            _ => "unknown",
+        }
+    } catch { _ => "unknown" }
+}
+
+/// What the stdout lines have said so far.
+pub struct Run {
+    output: str,
+    width: u64 = 0,
+    height: u64 = 0,
+    has_result: bool = false,
+    failure: str = "",
+}
+
+/// One stdout JSON line. Returns the progress stage, if it was one.
+pub fn line(mut run: Run, data: str) -> Option<str> {
+    if data.trim().is_empty() || !run.failure.is_empty() { return .None }
+    let v = try {
+        std.json.decode_value_bytes(std.bytes.of_str(data).view_of(), 32)?
+    } catch {
+        _ => {
+            run.failure = "Invalid WithoutBG event"
+            return .None
+        },
+    }
+    let event = text(v, "event")
+    if event == "progress" {
+        let stage = text(v, "stage")
+        if !stage.is_empty() { return .Some(move stage) }
+    } else if event == "error" {
+        let message = text(v, "message")
+        run.failure = "WithoutBG failed (${code_of(v)}): ${if message.is_empty() { "unknown error" } else { message.clone() }}"
+    } else if event == "result" {
+        let out = text(v, "output")
+        let w = number(v, "width")
+        let h = number(v, "height")
+        if out.is_empty() || w == 0 || h == 0 {
+            run.failure = "WithoutBG returned an invalid result event"
+        } else if std.path.normalize(out) != std.path.normalize(run.output) {
+            run.failure = "WithoutBG returned an unexpected output path"
+        } else {
+            run.width = w
+            run.height = h
+            run.has_result = true
+        }
+    }
+    .None
+}
+
+/// Runs one removal to the end. Sends progress, then exactly one of Done, Failed
+/// or Cancelled. A failed or cancelled run leaves no output file.
+pub fn run(tool: Install, input: str, output: str, events: std.sync.Channel<Event>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
+    let state = Run { output: output.clone() }
+    let cancelled = false
+    let stderr = std.bytes.Bytes.new()
+    let code = 255u8
+    if std.path.normalize(input) == std.path.normalize(output) {
+        state.failure = "outputPath must not overwrite inputPath"
+    } else {
+        try {
+            code = drive(tool, input, output, events, stop, mut state, mut stderr, mut cancelled)?
+        } catch {
+            e => state.failure = "WithoutBG could not run: $e",
+        }
+    }
+    if !cancelled && state.failure.is_empty() && code == 0u8 && state.has_result {
+        let _ = events.try_send(.Done { output: output.clone(), width: state.width, height: state.height })
+        return
+    }
+    try { std.sys.Fs.remove(output)? } catch { _ => {} }
+    if cancelled {
+        let _ = events.try_send(.Cancelled)
+        return
+    }
+    if state.failure.is_empty() {
+        let said = try { stderr.to_str()?.trim().clone() } catch { _ => "" }
+        state.failure = if said.is_empty() { "WithoutBG exited with code $code without a result event" } else { said.clone() }
+    }
+    let _ = events.try_send(.Failed { message: state.failure.clone() })
+}
+
+fn drive(tool: Install, input: str, output: str, events: std.sync.Channel<Event>, stop: std.sync.Channel<bool>,
+    mut state: Run, mut stderr: std.bytes.Bytes, mut cancelled: bool) -> u8
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(tool.bin)
+    std.sys.arg(mut cmd, "--input")
+    std.sys.arg(mut cmd, input)
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, output)
+    std.sys.arg(mut cmd, "--model")
+    std.sys.arg(mut cmd, tool.model)
+    std.sys.arg(mut cmd, "--json")
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pid = child.pid().to_u64()
+
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let out_open = true
+    let err_open = true
+    while out_open || err_open {
+        if !cancelled && stop.try_recv() is .Ok(_) {
+            cancelled = true
+            kill(pid)
+        }
+        if out_open {
+            chunk.clear()
+            try {
+                if child.read_stdout_within(mut chunk, 25_000_000)? == 0 { out_open = false }
+                for b in chunk.view_of() {
+                    if b == 10u8 { flush(mut pending, mut state, events, pid) } else { pending.push_byte(b) }
+                }
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {},
+                e => { child.abort(); fail e },
+            }
+        }
+        if err_open {
+            chunk.clear()
+            try {
+                if child.read_stderr_within(mut chunk, 25_000_000)? == 0 { err_open = false }
+                // Kept for the failure message; capped so a chatty engine cannot grow it.
+                for b in chunk.view_of() {
+                    if stderr.len() < 16384 { stderr.push_byte(b) }
+                }
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {},
+                e => { child.abort(); fail e },
+            }
+        }
+    }
+    flush(mut pending, mut state, events, pid)
+    match child.wait()? {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+}
+
+fn flush(mut pending: std.bytes.Bytes, mut state: Run, events: std.sync.Channel<Event>, pid: u64)
+    needs { std.sys.Process } {
+    let data = try { pending.to_str()?.clone() } catch { _ => "(non-utf8)" }
+    pending.clear()
+    let failed = !state.failure.is_empty()
+    if line(mut state, data) is .Some(stage) { let _ = events.try_send(.Progress { stage: stage.clone() }) }
+    if !failed && !state.failure.is_empty() { kill(pid) }
+}
+
+fn kill(pid: u64) needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 15)? } catch { _ => {} }
+}

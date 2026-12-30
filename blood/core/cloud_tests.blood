@@ -1,0 +1,209 @@
+/// Cloud tests. Everything talks to testdata/fake_cloud.py on 127.0.0.1 with a
+/// fake keyring and browser; no production service or real credential is used.
+namespace core.cloud.tests
+
+fn server_script() -> str needs { std.sys.Fs } {
+    for root in [".", "core", "blood/core", "..", "../core"] {
+        let p = "$root/testdata/fake_cloud.py"
+        let found = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if found { return p }
+    }
+    "core/testdata/fake_cloud.py"
+}
+
+fn start(tmp: str) -> (std.sys.IoChild, str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, server_script())
+    std.sys.arg(mut cmd, tmp.clone())
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(64)
+    while true {
+        chunk.clear()
+        let n = try {
+            child.read_stdout_within(mut chunk, 10_000_000_000)?
+        } catch {
+            e => {
+                child.abort()
+                fail e
+            },
+        }
+        out.push_bytes(chunk.view_of())
+        let text = try { out.to_str()? } catch { _ => "" }
+        if n == 0 || text.contains("\n") {
+            return (child, "http://127.0.0.1:${text.trim()}")
+        }
+    }
+    (child, "")
+}
+
+fn stop_channel() -> std.sync.Channel<bool> { std.sync.Channel<bool>.new(1) }
+
+fn text_of(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+fn job(image: str, dir: str, model: str) -> core.cloud.Job {
+    core.cloud.Job { image: image.clone(), output_dir: dir.clone(), model: model.clone() }
+}
+
+fn refused(move r: Result<core.cloud.Done, core.cloud.Error>) -> str {
+    match move r {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "pkce, callback checks and page allowlist" {
+    provide { std.sys.Host } {
+    // RFC 7636 appendix B.
+    assert core.cloud.challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let v = core.cloud.random_token()?
+    assert v.len() == 43 && v != core.cloud.random_token()?
+    assert core.cloud.percent_encode("http://127.0.0.1:5/callback") == "http%3A%2F%2F127.0.0.1%3A5%2Fcallback"
+    let code = "a".replace("a", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")
+    let ok = "GET /callback?state=s1&code=$code HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n"
+    assert core.cloud.check_callback(ok, 9u16, "s1") is .Code { .. }
+    assert core.cloud.check_callback(ok, 9u16, "other") is .Invalid
+    assert core.cloud.check_callback(ok, 10u16, "s1") is .Invalid
+    assert core.cloud.check_callback(ok.replace("GET", "POST"), 9u16, "s1") is .Invalid
+    assert core.cloud.check_callback(ok.replace("/callback", "/x"), 9u16, "s1") is .Invalid
+    assert core.cloud.check_callback(ok.replace("127.0.0.1:9", "evil:9"), 9u16, "s1") is .Invalid
+    assert core.cloud.check_callback(ok.replace(code, "short"), 9u16, "s1") is .Invalid
+    assert core.cloud.check_callback(ok.replace("code=$code", "error=access_denied"), 9u16, "s1") is .Cancelled
+    let cfg = core.cloud.production()
+    assert (try { core.cloud.page_url(cfg, "/pricing?tab=payg")? } catch { _ => "" }) == "https://upscayl.org/pricing?tab=payg"
+    assert (try { core.cloud.page_url(cfg, "/../evil")? } catch { _ => "" }) == ""
+    assert core.cloud.allowed(cfg, "https://x") && !core.cloud.allowed(cfg, "http://127.0.0.1:1/")
+    assert !core.cloud.allowed(core.cloud.fake("http://127.0.0.1:1"), "https://upscayl.org")
+    }
+}
+
+test "pricing, credits and names" {
+    let free = core.cloud.pricing_of(core.cloud.Profile {})
+    assert !free.can_enhance && free.max_megapixels == 16.0
+    let trial = core.cloud.pricing_of(core.cloud.Profile { on_trial: true, subscribed: true })
+    assert !trial.can_enhance && trial.max_megapixels == 64.0
+    assert core.cloud.pricing_of(core.cloud.Profile { subscribed: true }).max_megapixels == 256.0
+    assert core.cloud.pricing_of(core.cloud.Profile { extra_credits: 1.0, business: true }).max_megapixels == 512.0
+    assert core.cloud.image_credits(1000, 1000, 4, "upscayl-standard-4x", 512.0, "off", "off") == 1
+    assert core.cloud.image_credits(5000, 4000, 4, "upscayl-standard-4x", 512.0, "pro", "max") == 6
+    assert core.cloud.image_credits(8000, 8000, 4, "upscayl-standard-4x", 1000.0, "off", "off") == 6
+    assert core.cloud.image_credits(8000, 8000, 4, "upscayl-lite-4x", 1000.0, "off", "off") == 3
+    assert core.cloud.image_credits(8000, 8000, 4, "upscayl-standard-4x", 16.0, "off", "off") == 1
+    assert core.cloud.model_ids().len() == 12
+    assert core.cloud.output_path(job("/a/my.cat.jpg", "/o", "upscayl-lite-4x")) == "/o/my.cat_upscayl_cloud_4x_upscayl-lite-4x.png"
+    assert core.cloud.safe_stem("../pho to.png") == "___pho to"
+    assert !core.cloud.safe_stem("../../etc/passwd").contains("/")
+}
+
+fn scenario(tmp: str, stop: std.sync.Channel<bool>, progress: std.sync.Channel<str>, halt: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, core.cloud.Error } {
+    let (server, base) = start(tmp)?
+    defer server.abort()
+    let cfg = core.cloud.fake(base)
+    let c = core.cloud.Client { cfg: core.cloud.copy(cfg), keyring: "$tmp/secret-tool", opener: "$tmp/browser" }
+
+    let image = "$tmp/in \"q\".png"
+    std.sys.Fs.write(image, [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 1u8])?
+    assert refused(try { core.cloud.upscale(mut c, job(image, tmp, "upscayl-standard-4x"), progress, stop)? }).contains("Log in")
+
+    // Login, including a forged callback that must be rejected.
+    assert core.cloud.login(mut c, stop)?
+    assert c.secure
+    let stored = text_of("$tmp/keyring")
+    assert stored.contains("r+1/=") && !stored.contains("desktopSessionId") && !stored.contains("id_token")
+
+    // Restore from the keyring, then the ID token is refreshed on first use.
+    let again = core.cloud.Client { cfg: core.cloud.copy(cfg), keyring: "$tmp/secret-tool", opener: "$tmp/browser" }
+    core.cloud.restore(mut again)
+    let account = core.cloud.account(mut again, stop)?
+    assert (account.credits ?? 0.0) == 10.0 && account.plan_status == "active"
+    assert account.action is .Manage
+    assert account.pricing.can_enhance && account.pricing.max_megapixels == 256.0
+    assert core.cloud.check_session(mut again, stop)
+
+    // Upload, poll, download.
+    let done = core.cloud.upscale(mut c, job(image, tmp, "upscayl-standard-4x"), progress, stop)?
+    assert done.output.ends_with("_upscayl_cloud_4x_upscayl-standard-4x.png")
+    assert text_of_bytes(done.output) > 8
+    assert (progress.try_recv() is .Ok(_))
+    assert refused(try { core.cloud.upscale(mut c, job(image, tmp, "upscayl-standard-4x"), progress, stop)? }).contains("already exists")
+    assert refused(try { core.cloud.upscale(mut c, job(image, tmp, "upscayl-lite-4x"), progress, stop)? }) == "Not enough credits"
+    assert refused(try { core.cloud.upscale(mut c, job(image, tmp, "upscayl-clear-boost-4x"), progress, stop)? }) == "GPU fell over"
+    let slow = core.cloud.Client { cfg: core.cloud.copy(cfg), keyring: "$tmp/secret-tool", opener: "$tmp/browser" }
+    core.cloud.restore(mut slow)
+    slow.cfg.timeout_ms = 300
+    assert refused(try { core.cloud.upscale(mut slow, job(image, tmp, "upscayl-natural-max-4x"), progress, stop)? }).contains("timed out")
+    let _ = halt.try_send(true)
+    assert refused(try { core.cloud.upscale(mut c, job(image, tmp, "upscayl-natural-plus-4x"), progress, halt)? }).contains("Stopped")
+
+    // Redirects and non-images never reach the output.
+    let bad = "$tmp/bad.png"
+    assert (try { core.cloud.download(cfg, "$base/redirect.png", bad, false, stop)? }) is .Err(_)
+    assert (try { core.cloud.download(cfg, "$base/html.png", bad, false, stop)? }) is .Err(_)
+    assert (try { core.cloud.download(cfg, "http://example.invalid/x.png", bad, false, stop)? }) is .Err(_)
+    assert !there(bad)
+    for e in std.sys.Fs.list(tmp)? { assert !e.name.ends_with(".tmp") }
+
+    // History: 12 per page, then the rest; non-https thumbnails are dropped.
+    let first = core.cloud.history(mut c, Option.None, stop)?
+    assert first.items.len() == 12 && first.items[0].thumbnail == ""
+    assert first.next.is_some()
+    let second = core.cloud.history(mut c, first.next, stop)?
+    assert second.items.len() == 3 && second.next.is_none()
+    let one = core.cloud.download_item(mut c, "t00", 0, tmp, stop)?
+    let two = core.cloud.download_item(mut c, "t00", 0, tmp, stop)?
+    assert one != two && one.starts_with("$tmp/") && two.ends_with("_2.png")
+
+    // Server-side revocation signs out and clears the keyring.
+    let r = core.cloud.send(cfg, core.cloud.Http { url: "$base/revoke" }, stop)?
+    assert r.status == 200
+    assert !core.cloud.check_session(mut again, stop)
+    assert !there("$tmp/keyring")
+
+    // Logout revokes and clears; a missing keyring keeps the session in memory.
+    let mem = core.cloud.Client { cfg: core.cloud.copy(cfg), keyring: "$tmp/no-such-tool", opener: "$tmp/browser" }
+    assert core.cloud.login(mut mem, stop)?
+    assert !mem.secure && mem.session.is_some() && !there("$tmp/keyring")
+    core.cloud.logout(mut mem, stop)
+    assert mem.session.is_none()
+    let log = core.cloud.send(cfg, core.cloud.Http { url: "$base/log" }, stop)?
+    assert log.body.contains("\"status\": \"revoked\"")
+    assert log.body.contains("\"userId\": \"u1\"") && log.body.contains("filename=\\\"in")
+}
+
+test "sign in, account, upload, history, sign out against the fake server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ups-cloud")?
+        let tmp = "${dir.path()}"
+        let why = ""
+        let stop = stop_channel()
+        let progress = std.sync.Channel<str>.new(0)
+        let halt = stop_channel()
+        try {
+            scenario(tmp, stop, progress, halt)?
+        } catch {
+            std.sys.IoError { path, .. } => why = "io $path",
+            core.cloud.Error { message, .. } => why = message.clone(),
+        }
+        stop.close_drain { move _ => {} }
+        progress.close_drain { move _ => {} }
+        halt.close_drain { move _ => {} }
+        dir.close()?
+        if why != "" { std.sys.Stdio.eprintln(why) }
+        assert why == ""
+    }
+}
+
+fn text_of_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)?.len() } catch { _ => 0u64 }
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Launcher. Works as AppRun, from the unpacked tarball, and as /usr/bin/upscayl-blood.
+self="$(readlink -f "$0")"
+dir="$(dirname "$self")"
+for p in "$dir/usr/lib/upscayl-blood" "$dir/../lib/upscayl-blood"; do
+    if [ -x "$p/upscayl-blood" ]; then
+        # The app looks for resources/ under UPSCAYL_ROOT.
+        UPSCAYL_ROOT="$(readlink -f "$p")"
+        export UPSCAYL_ROOT
+        exec "$UPSCAYL_ROOT/upscayl-blood" "$@"
+    fi
+done
+echo "upscayl-blood: lib/upscayl-blood not found near $dir" >&2
+exit 1

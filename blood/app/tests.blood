@@ -31,7 +31,8 @@ test "progress and done events" {
 
 test "model, scale and format reach the command" {
     let s = state()
-    upscayl.update(mut s, .Model(1))
+    s.draft = "upscayl-lite-4x"
+    upscayl.update(mut s, .ConfirmModel)
     upscayl.update(mut s, .Scale(1))
     upscayl.update(mut s, .Format(2))
     upscayl.update(mut s, .ToggleDouble)
@@ -85,4 +86,95 @@ test "dragging the slider through the real input routing moves the split" {
 fn on(mut s: upscayl.State, move msg: upscayl.Msg, move cmds: ui.Cmds<upscayl.Msg>) -> ui.Cmds<upscayl.Msg> {
     upscayl.update(mut s, msg)
     move cmds
+}
+
+test "right-to-left lines keep Latin words and brackets readable" {
+    assert upscayl.rtl_fix("(4X)") == ")X4("
+    assert upscayl.rtl_fix("EXIF.") == "FIXE."
+    assert upscayl.rtl_fix("a Double Upscayl b") == "b lyacspU elbuoD a"
+    assert upscayl.starts_arabic("صيغة png") && !upscayl.starts_arabic("png صيغة")
+    assert upscayl.plain("Upscayl 🚀") == "Upscayl"
+}
+
+test "batch: turns double off, runs as a batch, pairs results by stem" {
+    let s = state()
+    s.settings.doubleUpscayl = true
+    upscayl.open_folder(mut s, "/p", ["/p/a.jpg", "/p/b.png"])
+    assert !s.settings.doubleUpscayl && s.output_dir == "/p" && s.batch.is_some()
+    upscayl.update(mut s, .Action)
+    assert s.running
+    match upscayl.command(s, "/p") {
+        .BatchUpscale { request } => assert request.input == "/p"
+        _ => assert false
+    }
+    let _ = upscayl.engine_event(mut s, .Progress { line: "a.jpg -> a.png Successful!" })
+    assert upscayl.engine_event(mut s, .BatchDone { folder: "/o" }) is .Some(_)
+    upscayl.batch_done(mut s, "/o", ["/o/a.png"])
+    if s.batch is .Some(b) {
+        assert b.ok == 1 && b.outputs[0] == "/o/a.png" && b.outputs[1] == ""
+    } else { assert false }
+    s.running = false
+    upscayl.update(mut s, .Reset)
+    assert s.batch.is_none()
+}
+
+test "model picker: filter, search, confirm" {
+    let s = state()
+    s.custom = ["my-2x"]
+    upscayl.update(mut s, .ToggleModels)
+    assert upscayl.visible_models(s).len() == 8
+    upscayl.update(mut s, .Filter(2))
+    assert upscayl.visible_models(s).len() == 1
+    upscayl.update(mut s, .Filter(0))
+    upscayl.update(mut s, .Search("digital"))
+    assert upscayl.visible_models(s).len() == 1
+    upscayl.update(mut s, .DraftModel("my-2x"))
+    upscayl.update(mut s, .ConfirmModel)
+    assert s.settings.selectedModelId == "my-2x" && !s.models_open
+}
+
+test "settings inputs" {
+    let s = state()
+    upscayl.update(mut s, .ScaleText("12"))
+    upscayl.update(mut s, .ScaleText("40"))
+    assert s.settings.scale == "12" && s.scale_text == "40"
+    upscayl.update(mut s, .TileSize("64"))
+    assert s.settings.tileSize is .Some(_)
+    upscayl.update(mut s, .TileSize(""))
+    assert s.settings.tileSize is .None
+    upscayl.update(mut s, .Compression(0.5))
+    upscayl.update(mut s, .KeepModel(2.0))
+    assert s.settings.compression == 50 && s.settings.keepModelMinutes == 25
+    upscayl.update(mut s, .Toggle(.Metadata))
+    assert s.confirm_metadata
+    upscayl.update(mut s, .ChangeToJpg)
+    assert s.settings.saveImageAs == "jpg" && !s.confirm_metadata
+    upscayl.update(mut s, .Theme("tokyo-night-day"))
+    assert s.settings.themeMode == "light" && upscayl.palette("tokyo-night-day").light
+    upscayl.update(mut s, .ResetAll)
+    assert s.settings.theme == "upscayl" && s.settings.compression == 0
+}
+
+test "custom models folder must be named models and hold model files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("upscayl-models")?
+        defer t.close()?
+        let s = state()
+        upscayl.choose_models(mut s, "${t.path()}")
+        assert s.settings.customModelsPath is .None && !s.toast.is_empty()
+        let dir = "${t.path()}/models"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/my-2x.param", std.bytes.of_str("x"))?
+        upscayl.choose_models(mut s, dir)
+        assert s.custom.len() == 1 && s.settings.customModelsPath is .Some(_)
+    }
+}
+
+test "every selectable language loads its strings" {
+    provide { std.sys.Host } {
+        for code in upscayl.LANGUAGES {
+            let tr = core.i18n.load("../renderer/locales", code)
+            if code != "en" { assert tr.t("Upload Image") != "Upload Image" }
+        }
+    }
 }

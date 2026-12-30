@@ -1,1 +1,5 @@
-Workspace { members: ["vendor/pkg/abi", "vendor/pkg/color", "vendor/pkg/gpu", "vendor/pkg/motion", "vendor/pkg/image", "vendor/pkg/ui", "vendor/pkg/ui/app", "vendor/pkg/ui/authority", "vendor/pkg/ui/doc", "vendor/pkg/ui/handoff", "vendor/pkg/ui/render_plan", "vendor/pkg/ui/tokens", "examples/drop_probe", "core", "app"] }
+Workspace { members: ["vendor/pkg/abi", "vendor/pkg/color", "vendor/pkg/gpu", "vendor/pkg/motion", "vendor/pkg/image", "vendor/pkg/ui", "vendor/pkg/ui/app", "vendor/pkg/ui/authority", "vendor/pkg/ui/doc", "vendor/pkg/ui/handoff", "vendor/pkg/ui/render_plan", "vendor/pkg/ui/tokens", "examples/drop_probe", "core", "app", "core/history", "app/history"]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

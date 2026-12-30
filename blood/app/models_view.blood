@@ -1,0 +1,126 @@
+/// The model picker (select-model-dialog.tsx) and the shared modal frame.
+namespace upscayl
+
+/// The scrim and the centred panel of a modal. `close` runs on a scrim click.
+pub fn modal(mut v: ui.View<Msg>, l: Look, key: str, w: f32, h: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let scrim = v.style(ui.Style { bg: .Some(rgb(0x000000u32, 0.6)), overlay: true, blocks_input: true })
+    let panel = v.style(ui.Style { bg: .Some(rgb(l.p.popover, 1.0)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 18.0, overlay: true, blocks_input: true, clip_children: true })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v => v.on_click(move close) }
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 10.0, pad: ui.Insets.all(14.0), style: panel }) { mut v =>
+                v.on_click(.Swallow)
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// The model's bundled thumbnail, or a placeholder for imported models.
+pub fn thumbnail(s: State, mut v: ui.View<Msg>, l: Look, id: str, side: f32) {
+    let blank = v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.1)), radius: 10.0 })
+    let ai = centered(mut v, l, 13.0, ui.FACE_SEMIBOLD, l.p.muted_fg)
+    let found = s.art.lookup(art_key(preview_path(s.root, id, "thumbnail"), THUMB))
+    if found is .Some(a) && !a.id.is_none() {
+        v.image("thumb", ui.Size { w: side, h: side }, a.id)
+    } else {
+        badge(mut v, "thumb", "AI", side, side, blank, ai)
+    }
+}
+
+fn large(s: State, file: str) -> Option<Art> {
+    s.art.lookup(art_key(preview_path(s.root, s.draft, file), LARGE))
+}
+
+fn comparison(s: State, mut v: ui.View<Msg>, l: Look, bw: f32, bh: f32) {
+    let sub = centered(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let before = large(s, "before")
+    let after = large(s, "after")
+    if before is .Some(a) && after is .Some(b) && !a.id.is_none() && !b.id.is_none() {
+        let (w, h) = contain(b.w, b.h, bw, bh)
+        compare(mut v, l, a.id, b.id, w, h, s.preview_split, s.t("Before"), s.t("After"), |r| Msg.PreviewSplit(r))
+    } else {
+        let text = if !core.models.is_built_in(s.draft) { "No bundled preview" } else if before is .Some(_) && after is .Some(_) { "Comparison preview unavailable" } else { "Loading image..." }
+        v.col("none", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            v.text_box("t", text, .Fill, .Hug, sub)
+        }
+    }
+}
+
+fn info(mut v: ui.View<Msg>, l: Look, key: str, name: str, value: str) {
+    let left = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let right = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.fg)
+    v.row(key, ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        v.text_box("n", name, .Fixed { pt: 130.0 }, .Hug, left)
+        v.text_box("v", value, .Fill, .Hug, right)
+    }
+}
+
+pub fn model_dialog(s: State, mut v: ui.View<Msg>, l: Look, vw: f32, vh: f32) {
+    let w = std.num.min(vw - 40.0, 800.0)
+    let h = std.num.min(vh - 40.0, 520.0)
+    modal(mut v, l, "models", w, h, .ToggleModels) { mut v =>
+        if s.zoom {
+            comparison(s, mut v, l, w - 28.0, h - 80.0)
+            let st = chip(mut v, l, false, 10.0, 12.0)
+            v.button_box("back", s.t("Close"), .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, st, .Zoom)
+        } else {
+            picker(s, mut v, l, w - 28.0, h - 28.0)
+        }
+    }
+}
+
+fn picker(s: State, mut v: ui.View<Msg>, l: Look, w: f32, h: f32) {
+    let input = v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.05)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 10.0, color: .Some(rgb(l.p.fg, 1.0)), font: font(l, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left), pad: ui.Insets.all(8.0) })
+    let name = ink(mut v, l, 12.0, ui.FACE_MEDIUM, l.p.fg)
+    let hint = ink(mut v, l, 11.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let title = ink(mut v, l, 14.0, ui.FACE_SEMIBOLD, l.p.fg)
+    let list_w: f32 = 300.0
+    let detail_w = w - list_w - 12.0
+    v.row("top", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }) { mut v =>
+        v.field("search", s.t("Search"), s.search, ui.FieldSpec { w: .Fill, style: input }, { move text => Msg.Search(text.clone()) })
+        for i in 0..3u64 {
+            let label = if i == 0 { "All models" } else if i == 1 { "Built-in models" } else { "Custom models" }
+            let st = chip(mut v, l, s.filter == i, 9.0, 12.0)
+            v.col_ix(i, ui.Box { w: .Fixed { pt: 110.0 } }) { mut v =>
+                v.button_box("f", label, .Fill, .Fixed { pt: 30.0 }, st, .Filter(i))
+            }
+        }
+    }
+    v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.scroll("list", ui.Box { w: .Fixed { pt: list_w }, h: .Fill, gap: 6.0 }) { mut v =>
+            let shown = visible_models(s)
+            if shown.is_empty() { v.text("none", s.t("No results found."), hint) }
+            for i in 0..shown.len() {
+                let on = shown[i].id == s.draft
+                let row = v.style(ui.Style { bg: .Some(rgb(l.p.fg, if on { 0.12 } else { 0.02 })), hover_bg: .Some(rgb(l.p.accent, 1.0)), radius: 14.0, border: .Some(rgb(l.p.fg, if on { 0.3 } else { 0.0 })), border_w: 1.0 })
+                v.row_ix(i, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(4.0), style: row, align: ui.Align.Center }) { mut v =>
+                    v.on_click(.DraftModel(shown[i].id.clone()))
+                    thumbnail(s, mut v, l, shown[i].id, 44.0)
+                    v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("n", tail(shown[i].name, 34), name)
+                        v.text("d", if shown[i].custom { "custom" } else { "built-in" }, hint)
+                    }
+                }
+            }
+        }
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            comparison(s, mut v, l, detail_w, h - 250.0)
+            let custom = !core.models.is_built_in(s.draft)
+            if !custom {
+                let st = chip(mut v, l, false, 8.0, 12.0)
+                v.button_box("zoom", s.t("Zoom"), .Fixed { pt: 90.0 }, .Fixed { pt: 26.0 }, st, .Zoom)
+            }
+            v.text_box("name", s.t(model_name(s.draft)), .Fill, .Hug, title)
+            info(mut v, l, "type", "Model Type", if custom { "Custom model" } else { "Built-in model" })
+            info(mut v, l, "scale", "Scale support", "${core.models.scale_of(s.draft)}x")
+            info(mut v, l, "for", "Recommended for", s.t(model_description(s.draft)))
+        }
+    }
+    let cancel = chip(mut v, l, false, 10.0, 12.0)
+    let ok = chip(mut v, l, true, 10.0, 12.0)
+    v.row("foot", ui.Box { w: .Fill, gap: 8.0, justify: ui.Justify.End }) { mut v =>
+        v.button_box("cancel", s.t("Cancel"), .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, cancel, .ToggleModels)
+        v.button_box("ok", s.t("Select AI Model"), .Fixed { pt: 200.0 }, .Fixed { pt: 30.0 }, ok, .ConfirmModel)
+    }
+}

@@ -1,0 +1,143 @@
+/// compose-cutout.ts on straight-alpha RGBA8: feather, drop shadow, backdrop.
+/// Pure; codecs stay with the caller.
+namespace core.cutout.compose
+
+@derive(Copy, Eq) pub struct Shadow {
+    enabled: bool = false,
+    opacity: u64 = 35,
+    blur: u64 = 40,
+    offset: u64 = 20,
+}
+
+@derive(Copy, Eq) pub enum Backdrop {
+    Alpha,
+    Solid { rgb: u32 },
+    /// Preview only: stands for transparency on screen.
+    Checker { cell: u64 },
+}
+
+@derive(Copy) pub struct Look {
+    backdrop: Backdrop = Backdrop.Alpha,
+    /// 0..10 px of the full-size image.
+    feather: f32 = 0.0,
+    shadow: Shadow = Shadow {},
+}
+
+/// Box radii whose three passes approximate a Gaussian of `sigma`.
+fn radii(sigma: f32) -> [u64; 3] {
+    let v = 12.0 * sigma * sigma / 3.0 + 1.0
+    let root = std.f32.sqrt(v)
+    let low = std.f32.floor(root).to_u64()
+    if low % 2 == 0 && low > 0 { low -= 1 }
+    let l = low.to_f32()
+    let m = std.f32.round((12.0 * sigma * sigma - 3.0 * l * l - 12.0 * l - 9.0) / (-4.0 * l - 4.0))
+    let small = if m > 0.0 { m.to_u64() } else { 0u64 }
+    let r = (low - 1) / 2
+    [if 0 < small { r } else { r + 1 }, if 1 < small { r } else { r + 1 }, if 2 < small { r } else { r + 1 }]
+}
+
+/// One box pass along a line; outside the image counts as transparent.
+fn box_line(src: [u16], mut dst: [u16], start: u64, step: u64, n: u64, r: u64) {
+    let d: u32 = (2 * r + 1).to_u32()
+    let sum = 0u32
+    for i in 0..(if r + 1 < n { r + 1 } else { n }) { sum += src[start + i * step].to_u32() }
+    for i in 0..n {
+        dst[start + i * step] = ((sum + d / 2) / d).to_u16()
+        if i + r + 1 < n { sum += src[start + (i + r + 1) * step].to_u32() }
+        if i >= r { sum -= src[start + (i - r) * step].to_u32() }
+    }
+}
+
+/// Gaussian blur of a `w`x`h` alpha plane scaled by 256.
+fn blur(mut plane: Vec<u16>, w: u64, h: u64, sigma: f32) {
+    if !(sigma > 0.0) { return }
+    let other: Vec<u16> = Vec.filled<u16>(w * h, 0u16)
+    let rs = radii(sigma)
+    for k in 0u64..3u64 {
+        let r = rs[k]
+        if r == 0 { continue }
+        for y in 0..h { box_line(plane.view_of(), mut other.items.slice_mut(0, w * h), y * w, 1, w, r) }
+        for x in 0..w { box_line(other.view_of(), mut plane.items.slice_mut(0, w * h), x, w, h, r) }
+    }
+}
+
+fn alpha_plane(pixels: [u8], count: u64) -> Vec<u16> {
+    let a: Vec<u16> = Vec.filled<u16>(count, 0u16)
+    for i in 0..count { a[i] = pixels[i * 4 + 3].to_u16() * 256u16 }
+    a
+}
+
+/// destination-in with a blurred copy: alpha multiplies, colour is kept.
+pub fn feather(mut px: Vec<u8>, w: u64, h: u64, sigma: f32) {
+    if !(sigma > 0.0) { return }
+    let mask = alpha_plane(px.view_of(), w * h)
+    blur(mut mask, w, h, sigma)
+    for i in 0..w * h {
+        let a = px[i * 4 + 3].to_u32()
+        let m = (mask[i].to_u32() + 128u32) / 256u32
+        px[i * 4 + 3] = ((a * m + 127u32) / 255u32).to_u8()
+    }
+}
+
+/// Black shadow under the image; reach is 6% of the shorter side.
+pub fn drop_shadow(mut px: Vec<u8>, w: u64, h: u64, s: Shadow) {
+    if !s.enabled { return }
+    let reach = (if w < h { w } else { h }).to_f32() * 0.06
+    let size = s.blur.to_f32() / 100.0 * reach
+    let down = std.f32.round(s.offset.to_f32() / 100.0 * reach).to_u64()
+    // As canvas does: nothing is drawn without a blur or an offset.
+    if !(size > 0.0) && down == 0 { return }
+    let shade: Vec<u16> = Vec.filled<u16>(w * h, 0u16)
+    for y in down..h {
+        for x in 0..w { shade[y * w + x] = px[((y - down) * w + x) * 4 + 3].to_u16() * 256u16 }
+    }
+    blur(mut shade, w, h, size / 2.0)
+    for i in 0..w * h {
+        let sa = px[i * 4 + 3].to_u32()
+        let base = (shade[i].to_u32() + 128u32) / 256u32
+        let ha = (base * s.opacity.to_u32() + 50u32) / 100u32
+        let oa = sa * 255u32 + ha * (255u32 - sa)
+        if oa == 0u32 { continue }
+        for c in 0u64..3u64 {
+            px[i * 4 + c] = ((px[i * 4 + c].to_u32() * sa * 255u32 + oa / 2u32) / oa).to_u8()
+        }
+        px[i * 4 + 3] = ((oa + 127u32) / 255u32).to_u8()
+    }
+}
+
+/// destination-over: the fill goes behind, the result is opaque.
+pub fn backdrop(mut px: Vec<u8>, w: u64, h: u64, fill: Backdrop) {
+    if fill is .Alpha { return }
+    for y in 0..h {
+        for x in 0..w {
+            let rgb = match fill {
+                .Solid { rgb } => rgb,
+                .Checker { cell } => {
+                    if cell > 0 && (x / cell + y / cell) % 2 == 0 { 0x3f3f46u32 } else { 0x2b2b30u32 }
+                }
+                .Alpha => 0u32,
+            }
+            let i = (y * w + x) * 4
+            let a = px[i + 3].to_u32()
+            let under: [u32; 3] = [(rgb >> 16) & 255u32, (rgb >> 8) & 255u32, rgb & 255u32]
+            for c in 0u64..3u64 {
+                px[i + c] = ((px[i + c].to_u32() * a + under[c] * (255u32 - a) + 127u32) / 255u32).to_u8()
+            }
+            px[i + 3] = 255u8
+        }
+    }
+}
+
+/// Feather, then shadow, then backdrop. `scale` is this buffer's size relative
+/// to the full image (preview), so the feather looks the same.
+pub fn compose(mut px: Vec<u8>, w: u64, h: u64, look: Look, scale: f32) {
+    if px.len() < w * h * 4 { return }
+    feather(mut px, w, h, look.feather * scale)
+    drop_shadow(mut px, w, h, look.shadow)
+    backdrop(mut px, w, h, look.backdrop)
+}
+
+/// True when the composed image would equal the engine's own file.
+pub fn untouched(look: Look) -> bool {
+    look.backdrop is .Alpha && !(look.feather > 0.0) && !look.shadow.enabled
+}

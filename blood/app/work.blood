@@ -28,8 +28,11 @@ pub fn pick_main(folder: bool) -> u8 needs { Portal, std.sys.Stdio } {
     }
 }
 
+/// What a chooser was opened for.
+@derive(Copy, Eq) pub enum Ask { Image, Batch, Output, Models, History }
+
 pub struct Picked {
-    folder: bool,
+    ask: Ask,
     path: str,
     error: str = "",
 }
@@ -87,11 +90,12 @@ fn zenity(folder: bool, out: std.sync.Channel<PickReply>) -> (u8, str)
     output(move cmd, out)?
 }
 
-pub fn pick_worker(exe: str, requests: std.sync.Channel<bool>, out: std.sync.Channel<PickReply>)
+pub fn pick_worker(exe: str, requests: std.sync.Channel<Ask>, out: std.sync.Channel<PickReply>)
     needs { std.sys.Process } {
     while true {
-        let folder = try { requests.recv()? } catch { _ => break }
-        let picked = Picked { folder, path: "" }
+        let ask = try { requests.recv()? } catch { _ => break }
+        let folder = ask != .Image
+        let picked = Picked { ask, path: "" }
         try {
             let cmd = std.sys.command(exe)
             std.sys.arg(mut cmd, "--pick")
@@ -114,10 +118,16 @@ pub struct LoadRequest {
     path: str,
     generation: u64,
     result: bool,
+    /// Longest preview side.
+    side: u64 = 2048,
+    /// Set for thumbnails and previews; the key they are stored under.
+    key: str = "",
 }
 
 pub struct Loaded {
     generation: u64,
+    side: u64 = 2048,
+    key: str = "",
     result: bool,
     path: str,
     /// Preview texels, empty when no preview could be made.
@@ -138,9 +148,9 @@ fn decode_preview(mut out: Loaded, data: [u8]) -> bool {
         out.w = full.w.to_u64()
         out.h = full.h.to_u64()
         let long = if full.w > full.h { full.w } else { full.h }
-        if long > PREVIEW {
-            let w = std.num.max(1u64, full.w.to_u64() * PREVIEW.to_u64() / long.to_u64())
-            let h = std.num.max(1u64, full.h.to_u64() * PREVIEW.to_u64() / long.to_u64())
+        if long.to_u64() > out.side {
+            let w = std.num.max(1u64, full.w.to_u64() * out.side / long.to_u64())
+            let h = std.num.max(1u64, full.h.to_u64() * out.side / long.to_u64())
             let small = image.resize_with_cap(full, w.to_u32(), h.to_u32(), image.MAX_RASTER_PIXELS)?
             out.pw = small.w.to_u64()
             out.ph = small.h.to_u64()
@@ -189,7 +199,7 @@ fn magick_preview(mut out: Loaded, temp: str) needs { std.sys.Fs, std.sys.Proces
 }
 
 pub fn load(request: LoadRequest, temp: str) -> Loaded needs { std.sys.Fs, std.sys.Process } {
-    let out = Loaded { generation: request.generation, result: request.result, path: request.path.clone() }
+    let out = Loaded { generation: request.generation, side: request.side, key: request.key.clone(), result: request.result, path: request.path.clone() }
     try {
         let data = std.sys.Fs.read(request.path)?
         out.bytes = data.len()
@@ -209,20 +219,42 @@ pub fn load_worker(temp: str, requests: std.sync.Channel<LoadRequest>, out: std.
     }
 }
 
+/// A command with the settings it runs under.
+pub struct Job {
+    command: core.protocol.Command,
+    custom_models: Option<str>,
+    quiet: bool,
+}
+
 /// One job at a time. `finished` is sent after the job's last event.
-pub fn job_worker(ctx: core.jobs.Context, jobs: std.sync.Channel<core.protocol.Command>,
+pub fn job_worker(ctx: core.jobs.Context, jobs: std.sync.Channel<Job>,
     events: std.sync.Channel<core.protocol.Event>, finished: std.sync.Channel<bool>, stop: std.sync.Channel<bool>)
     needs { std.sys.Fs, std.sys.Process } {
     while true {
-        let command = try { jobs.recv()? } catch { _ => break }
+        let job = try { jobs.recv()? } catch { _ => break }
+        let Job { command, custom_models, quiet } = move job
         let again = core.jobs.Context {
             bin: ctx.bin.clone(),
             models_dir: ctx.models_dir.clone(),
-            custom_models: ctx.custom_models.clone(),
-            turn_off_notifications: ctx.turn_off_notifications,
+            custom_models,
+            turn_off_notifications: quiet,
             metadata: core.metadata.Tool { exiftool: ctx.metadata.exiftool.clone(), temp_root: ctx.metadata.temp_root.clone() },
         }
         core.jobs.run(again, command, events, stop)
         let _ = finished.try_send(true)
+    }
+}
+
+/// Opens folders and links with the desktop's handler.
+pub fn open_worker(targets: std.sync.Channel<str>) needs { std.sys.Process } {
+    while true {
+        let target = try { targets.recv()? } catch { _ => break }
+        try {
+            let cmd = std.sys.command("xdg-open")
+            std.sys.arg(mut cmd, target)
+            let _ = std.sys.Process.run_status(cmd)?
+        } catch {
+            _ => {},
+        }
     }
 }

@@ -1,0 +1,169 @@
+/// electron/utils/sd-cpp.ts: pinned engine and model, file layout, job script, tile count.
+/// Linux only: HOME and random ids are read from /proc so `jobs.run` needs no new effects.
+namespace core.sdcpp
+
+pub const ENGINE_TAG: str = "master-1266-da36a8e"
+pub const ENGINE_COMMIT: str = "da36a8e"
+pub const ENGINE_URL: str = "https://github.com/leejet/stable-diffusion.cpp/releases/download"
+pub const ENGINE_SYSTEM: str = "Linux-Ubuntu-24.04-x86_64-vulkan"
+pub const SCRIPT_URL: str = "https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/da36a8e/dgl-templates/kandinsky_imagesr/upscale.dgl"
+pub const MODEL_URL: str = "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/resolve/8c24b59ae1c5a1e7f7f211cbc184e2a3aa6ebd50"
+pub const WEIGHTS: str = "diffusion_pytorch_model.safetensors"
+
+pub struct SdError { message: str }
+
+pub struct Config {
+    /// Data folder; empty means the Electron app's `<config>/Upscayl/sd-cpp`, so downloads are shared.
+    root: str = "",
+    /// The server may only read and write inside this folder.
+    work_root: str = "/tmp/upscayl-imagine",
+    /// Stands in for upstream's "about 8 GB" confirm dialog; nothing is fetched while false.
+    allow_download: bool = false,
+    engine_url: str = ENGINE_URL,
+    script_url: str = SCRIPT_URL,
+    model_url: str = MODEL_URL,
+}
+
+pub fn Config.copied(c: Config) -> Config {
+    Config {
+        root: c.root.clone(),
+        work_root: c.work_root.clone(),
+        allow_download: c.allow_download,
+        engine_url: c.engine_url.clone(),
+        script_url: c.script_url.clone(),
+        model_url: c.model_url.clone(),
+    }
+}
+
+pub struct Paths {
+    root: str,
+    engine: str,
+    script: str,
+    vae: str,
+    transformer: str,
+}
+
+pub fn paths(root: str) -> Paths {
+    let model = "$root/Kandinsky-ImageSR-2.0"
+    Paths {
+        root: root.clone(),
+        engine: "$root/engine",
+        script: "$root/upscale.dgl",
+        vae: "$model/vae/$WEIGHTS",
+        transformer: "$model/transformer/$WEIGHTS",
+    }
+}
+
+pub fn data_root(c: Config) -> str needs { std.sys.Fs } {
+    if !c.root.is_empty() { return c.root.clone() }
+    let env = try { std.sys.Fs.read_text("/proc/self/environ")? } catch { _ => "" }
+    let home = "."
+    let config = ""
+    for entry in env.split("\0") {
+        if entry.starts_with("HOME=") { home = entry[5..entry.len()].clone() }
+        if entry.starts_with("XDG_CONFIG_HOME=/") { config = entry[16..entry.len()].clone() }
+    }
+    if config.is_empty() { config = "$home/.config" }
+    "$config/Upscayl/sd-cpp"
+}
+
+pub fn unique_id() -> str needs { std.sys.Fs } fails { SdError } {
+    try {
+        std.sys.Fs.read_text("/proc/sys/kernel/random/uuid")?.trim()
+    } catch { _ => fail SdError { message: "No random source." } }
+}
+
+/// First file called `name` under the engine folder.
+pub fn find(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let todo: Vec<str> = Vec.new()
+    todo.push(dir.clone())
+    while todo.len() > 0 {
+        let at = try { todo.pop()? } catch { _ => break }
+        let entries = try { std.sys.Fs.list(at)? } catch { _ => continue }
+        for e in entries {
+            let child = "$at/${e.name}"
+            if e.name == name && exists("$child") && !is_dir(child) { return .Some(child) }
+            if is_dir(child) { todo.push(child) }
+        }
+    }
+    .None
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(path)?
+        true
+    } catch { _ => false }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+pub struct JobScript {
+    input: str,
+    output_pattern: str,
+    upscale4x: bool,
+    quality: u64,
+}
+
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text.replace("\\", "/"))
+    try { out.to_str()? } catch { _ => "\"\"" }
+}
+
+/// The engine has no command line options for these settings, so they are written into its script.
+pub fn build_job_script(template: str, p: Paths, job: JobScript) -> str {
+    let names: Vec<str> = Vec.new()
+    let values: Vec<str> = Vec.new()
+    names.push("dit_path")
+    values.push(quoted(p.transformer))
+    names.push("vae_path")
+    values.push(quoted(p.vae))
+    names.push("input_path")
+    values.push(quoted(job.input))
+    names.push("output_path")
+    values.push(quoted(job.output_pattern))
+    names.push("upscale_4x")
+    values.push("${job.upscale4x}")
+
+    let done: Vec<bool> = Vec.filled(names.len(), false)
+    let lines: Vec<str> = Vec.new()
+    for line in template.split("\n") {
+        let next: str = line.clone()
+        let body = line.trim()
+        for i in 0u64..names.len() {
+            if done[i] || !body.starts_with(names[i]) { continue }
+            let rest = body[names[i].len()..body.len()].trim()
+            if !rest.starts_with("=") { continue }
+            let eq = try { line.find("=")? } catch { _ => continue }
+            next = "${line[0..eq + 1]} ${values[i]}"
+            done[i] = true
+        }
+        lines.push(next)
+    }
+    std.text.join(lines, "\n").replace("image::save(output_path, output)", "image::save(output_path, output, quality = ${job.quality})")
+}
+
+/// 4x above scale 2, else 2x.
+pub fn factor(scale: str) -> u64 {
+    let n = std.num.parse_f64(scale) catch { _ => 0.0 }
+    if n > 2.0 { 4 } else { 2 }
+}
+
+pub fn quality(compression: str) -> u64 {
+    let c = std.num.parse_u64(compression) catch { _ => 0u64 }
+    if c >= 99 { 1 } else { 100 - c }
+}
+
+/// Copy of upscale.dgl's "side", "stride", "cols" and "rows"; only the progress percent depends on it.
+pub fn count_tiles(width: u64, height: u64, factor: u64) -> u64 {
+    let side = 1024 / factor
+    along(width, side) * along(height, side)
+}
+
+fn along(length: u64, side: u64) -> u64 {
+    let stride = 3 * side / 4
+    if length <= side { return 1 }
+    (length - side + stride - 1) / stride + 1
+}

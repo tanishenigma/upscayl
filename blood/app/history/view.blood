@@ -1,0 +1,294 @@
+/// The history screen, batch grid, viewer and clear dialog. Colours are the
+/// "Upscayl" theme, as in the rest of the window.
+namespace history_view
+
+const Z900: u32 = 0x18181bu32
+const Z800: u32 = 0x27272au32
+const Z700: u32 = 0x3f3f46u32
+const Z600: u32 = 0x52525bu32
+const Z400: u32 = 0x9f9fa9u32
+const Z50: u32 = 0xfafafau32
+const WHITE: u32 = 0xffffffu32
+const RED: u32 = 0xb91c1cu32
+
+fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+fn ink<M>(mut v: ui.View<M>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: ui.Font { size_pt: size, face } })
+}
+
+fn centered<M>(mut v: ui.View<M>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: ui.Font { size_pt: size, face, align: ui.TextAlign.Center } })
+}
+
+fn chip<M>(mut v: ui.View<M>, bg: u32, alpha: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg, alpha)), hover_bg: .Some(rgb(Z600, 1.0)), radius: 10.0,
+        color: .Some(rgb(Z50, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center },
+    })
+}
+
+fn button<M>(mut v: ui.View<M>, key: str, label: str, w: f32, on: bool, move msg: M) {
+    let st = if on { chip(mut v, Z600, 1.0) } else { chip(mut v, Z700, 0.6) }
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+fn contain(w: u64, h: u64, bw: f32, bh: f32) -> (f32, f32) {
+    if w == 0 || h == 0 || !(bw > 0.0) || !(bh > 0.0) { return (0.0, 0.0) }
+    let a = w.to_f32()
+    let b = h.to_f32()
+    let k = if bw / a < bh / b { bw / a } else { bh / b }
+    (a * k, b * k)
+}
+
+fn clipped(text: str, max: u64) -> str {
+    let n: u64 = 0
+    let out = ""
+    for c in text.chars() {
+        if n == max {
+            out.push("...")
+            break
+        }
+        out.push_char(c)
+        n = n + 1
+    }
+    out
+}
+
+fn message<M>(mut v: ui.View<M>, title: str, detail: str) {
+    let big = centered(mut v, 16.0, ui.FACE_SEMIBOLD, Z50)
+    let small = centered(mut v, 13.0, ui.FACE_REGULAR, Z400)
+    v.col("message", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+        v.text_box("t", title, .Fill, .Hug, big)
+        if !detail.is_empty() { v.text_box("d", detail, .Fill, .Hug, small) }
+    }
+}
+
+/// The one entry point: draws the screen into a `w` by `h` area. `wrap` turns a
+/// history message into the app's own.
+pub fn view<M>(s: Screen, mut v: ui.View<M>, w: f32, h: f32, wrap: |Msg| -> M) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(Z800, 0.9)), border: .Some(rgb(WHITE, 0.09)), border_w: 1.0, radius: 32.0, clip_children: true })
+    v.stack("history", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.col("main", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 10.0, pad: ui.Insets.all(12.0), style: panel }) { mut v =>
+            header(s, mut v, wrap)
+            if s.tab == CLOUD {
+                message(mut v, "Cloud history", "Not ported to the Blood version yet")
+            } else if !s.error.is_empty() {
+                v.col("error", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+                    let red = centered(mut v, 13.0, ui.FACE_REGULAR, Z400)
+                    v.text_box("e", clipped(s.error, 90), .Fill, .Hug, red)
+                    button(mut v, "retry", "Try again", 110.0, true, wrap(Msg.Retry))
+                }
+            } else if s.loading {
+                message(mut v, "Loading history", "")
+            } else if s.items.len() == 0 {
+                message(mut v, "No history yet", "Finished images will show up here.")
+            } else {
+                grid(s, mut v, false, s.items, w - 24.0, wrap)
+                if s.pages > 1 { pager(mut v, s.page, s.pages, false, wrap) }
+            }
+        }
+        if s.batch is .Some(b) { batch_dialog(s, mut v, b, w, h, wrap) }
+        if s.viewer is .Some(open) { viewer(s, mut v, open, w, h, wrap) }
+        if s.confirm { confirm(mut v, w, h, wrap) }
+    }
+}
+
+fn header<M>(s: Screen, mut v: ui.View<M>, wrap: |Msg| -> M) {
+    v.row("header", ui.Box { w: .Fill, gap: 6.0, align: ui.Align.Center }) { mut v =>
+        let widths: [f32; 5] = [58.0, 40.0, 70.0, 56.0, 136.0]
+        for i in 0..5u64 {
+            v.col_ix(i, ui.Box { w: .Fixed { pt: widths[i] } }) { mut v =>
+                button(mut v, "tab", TABS[i], widths[i], s.tab == i, wrap(Msg.Tab(i)))
+            }
+        }
+        v.col("space", ui.Box { w: .Fill }) { mut _v => }
+        if s.tab != CLOUD {
+            button(mut v, "new", "Newest first", 92.0, !s.oldest, wrap(Msg.Sort(false)))
+            button(mut v, "old", "Oldest first", 92.0, s.oldest, wrap(Msg.Sort(true)))
+            if s.items.len() > 0 { button(mut v, "clear", "Clear all", 76.0, false, wrap(Msg.AskClear)) }
+        }
+    }
+}
+
+fn pager<M>(mut v: ui.View<M>, page: u64, pages: u64, batch: bool, wrap: |Msg| -> M) {
+    let gap = centered(mut v, 12.0, ui.FACE_REGULAR, Z400)
+    v.row("pager", ui.Box { w: .Fill, gap: 4.0, justify: ui.Justify.Center, align: ui.Align.Center }) { mut v =>
+        let back = if page > 0 { page - 1 } else { 0u64 }
+        button(mut v, "back", "Back", 56.0, false, wrap(if batch { Msg.BatchPage(back) } else { Msg.Page(back) }))
+        let numbers = page_numbers(page, pages)
+        for i in 0..numbers.len() {
+            v.col_ix(i, ui.Box { w: .Fixed { pt: 30.0 } }) { mut v =>
+                if numbers[i] < 0 {
+                    v.text_box("gap", "...", .Fill, .Hug, gap)
+                } else {
+                    let n = numbers[i].to_u64()
+                    button(mut v, "n", "${n + 1}", 30.0, n == page, wrap(if batch { Msg.BatchPage(n) } else { Msg.Page(n) }))
+                }
+            }
+        }
+        button(mut v, "next", "Next", 56.0, false, wrap(if batch { Msg.BatchPage(page + 1) } else { Msg.Page(page + 1) }))
+    }
+}
+
+fn grid<M>(s: Screen, mut v: ui.View<M>, batch: bool, items: Vec<history.Entry>, width: f32, wrap: |Msg| -> M) {
+    let columns = std.num.max(1u64, std.num.min(4u64, (width / 230.0).to_u64()))
+    let cw = (width - 10.0 * (columns - 1).to_f32()) / columns.to_f32()
+    v.scroll("grid", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        let rows = (items.len() + columns - 1) / columns
+        for r in 0..rows {
+            v.col_ix(r, ui.Box { w: .Fill }) { mut v =>
+                v.row("cells", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    for c in 0..columns {
+                        let i = r * columns + c
+                        if i < items.len() {
+                            v.col_ix(c, ui.Box { w: .Fixed { pt: cw } }) { mut v =>
+                                card(s, mut v, items[i], batch, i, cw, wrap)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn card<M>(s: Screen, mut v: ui.View<M>, e: history.Entry, batch: bool, i: u64, cw: f32, wrap: |Msg| -> M) {
+    let frame = v.style(ui.Style { bg: .Some(rgb(WHITE, 0.04)), hover_bg: .Some(rgb(Z700, 0.8)), border: .Some(rgb(WHITE, 0.07)), border_w: 1.0, radius: 16.0, clip_children: true })
+    let title = ink(mut v, 13.0, ui.FACE_SEMIBOLD, Z50)
+    let hint = ink(mut v, 11.0, ui.FACE_REGULAR, Z400)
+    let mid = centered(mut v, 13.0, ui.FACE_MEDIUM, Z400)
+    let is_batch = e.batch_count > 0
+    let ih = (cw - 12.0) * 0.7
+    let missing = false
+    v.col("card", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.all(6.0), style: frame }) { mut v =>
+        v.col("picture", ui.Box { w: .Fill, h: .Fixed { pt: ih }, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            v.on_click(wrap(Msg.Open { batch, index: i }))
+            if is_batch {
+                v.text_box("f", "Folder · ${e.batch_count} Images", .Fill, .Hug, mid)
+            } else if find_shot(s, e.output_path, history.THUMB) is .Some(k) && s.shots[k].state != 0 {
+                if s.shots[k].state == 2 {
+                    missing = true
+                    v.text_box("m", "File not found", .Fill, .Hug, mid)
+                } else {
+                    let (tw, th) = contain(s.shots[k].w, s.shots[k].h, cw - 12.0, ih)
+                    v.image("thumb", ui.Size { w: tw, h: th }, s.shots[k].id)
+                }
+            } else {
+                v.text_box("l", "Loading...", .Fill, .Hug, mid)
+            }
+        }
+        let name = if is_batch { "Batch Upscayl · ${e.batch_count}" } else { core.paths.file_name(e.input_path) }
+        v.text("name", clipped(name, std.num.max(8u64, (cw / 9.0).to_u64())), title)
+        v.text("when", "${date(e.created_at + s.utc_offset_ms)} · ${kind_label(e.kind)}", hint)
+        v.row("actions", ui.Box { w: .Fill, gap: 4.0, justify: ui.Justify.End }) { mut v =>
+            if !is_batch && !missing { button(mut v, "open", "Open", 46.0, false, wrap(Msg.OpenFile { batch, index: i })) }
+            if !missing { button(mut v, "show", "Folder", 52.0, false, wrap(Msg.ShowInFolder { batch, index: i })) }
+            button(mut v, "remove", "Remove", 62.0, false, wrap(Msg.Remove { batch, index: i }))
+        }
+    }
+}
+
+/// A full-area shade that keeps clicks from the screen below.
+fn shade<M>(mut v: ui.View<M>, alpha: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(0x000000u32, alpha)), radius: 32.0, overlay: true })
+}
+
+fn sheet<M>(mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(Z900, 1.0)), border: .Some(rgb(WHITE, 0.15)), border_w: 1.0, radius: 20.0, clip_children: true })
+}
+
+fn batch_dialog<M>(s: Screen, mut v: ui.View<M>, b: Batch, w: f32, h: f32, wrap: |Msg| -> M) {
+    let back = shade(mut v, 0.6)
+    let body = sheet(mut v)
+    let title = ink(mut v, 15.0, ui.FACE_SEMIBOLD, Z50)
+    v.col("batch", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(24.0), style: back }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: body }) { mut v =>
+            v.text("t", "Batch Upscayl", title)
+            grid(s, mut v, true, b.items, w - 76.0, wrap)
+            if b.pages > 1 { pager(mut v, b.page, b.pages, true, wrap) }
+            v.row("foot", ui.Box { w: .Fill, gap: 6.0, justify: ui.Justify.End }) { mut v =>
+                button(mut v, "close", "Close", 70.0, false, wrap(Msg.Close))
+                button(mut v, "folder", "Show in folder", 110.0, true, wrap(Msg.ShowBatchFolder))
+            }
+        }
+    }
+}
+
+fn viewer<M>(s: Screen, mut v: ui.View<M>, open: Viewer, w: f32, h: f32, wrap: |Msg| -> M) {
+    let back = shade(mut v, 0.97)
+    let title = centered(mut v, 14.0, ui.FACE_SEMIBOLD, Z50)
+    let hint = centered(mut v, 12.0, ui.FACE_REGULAR, Z400)
+    let bw = w - 32.0
+    let bh = h - 140.0
+    v.col("viewer", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 6.0, pad: ui.Insets.all(16.0), style: back, align: ui.Align.Center }) { mut v =>
+        v.text_box("t", open.title, .Fill, .Hug, title)
+        v.text_box("d", open.detail, .Fill, .Hug, hint)
+        let original = Option<u64>.None
+        let has_original = false
+        if find_shot(s, open.original, 2048u32) is .Some(k) && s.shots[k].state == 1 {
+            original = .Some(k)
+            has_original = true
+        }
+        v.col("stage", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            if find_shot(s, open.output, 2048u32) is .Some(o) && s.shots[o].state != 0 {
+                if s.shots[o].state == 2 {
+                    v.text_box("m", "File not found", .Fill, .Hug, title)
+                } else {
+                    let (iw, ih) = contain(s.shots[o].w, s.shots[o].h, bw, bh)
+                    if original is .Some(k) {
+                        compare(mut v, s.shots[k].id, s.shots[o].id, iw, ih, s.split, wrap)
+                    } else {
+                        v.image("after", ui.Size { w: iw, h: ih }, s.shots[o].id)
+                    }
+                }
+            } else {
+                v.text_box("l", "Loading...", .Fill, .Hug, title)
+            }
+        }
+        if find_shot(s, open.original, 2048u32) is .Some(k) && s.shots[k].state == 2 {
+            v.text_box("noinput", "Could not load the original.", .Fill, .Hug, hint)
+        }
+        v.row("tools", ui.Box { w: .Fill, gap: 8.0, justify: ui.Justify.Center }) { mut v =>
+            button(mut v, "pick", if has_original { "Change original" } else { "Choose original to compare" }, 190.0, false, wrap(Msg.ChooseOriginal))
+            button(mut v, "close", "Close", 70.0, true, wrap(Msg.Close))
+        }
+    }
+}
+
+/// Original left of the split, result right.
+fn compare<M>(mut v: ui.View<M>, before: ui.ImageId, after: ui.ImageId, w: f32, h: f32, split: f32, wrap: |Msg| -> M) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(rgb(0xd4d4d8u32, 0.9)) })
+    let x = w * split
+    v.stack("compare", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.on_drag(|ev| Option<M>.Some(wrap(Msg.Split(ev.ratio_x()))))
+        v.image("after", ui.Size { w, h }, after)
+        v.col("left", ui.Box { w: .Fixed { pt: x }, h: .Fixed { pt: h }, style: clip }) { mut v =>
+            v.image("before", ui.Size { w, h }, before)
+        }
+        v.row("divider", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            v.rect("gap", ui.Box.fixed(if x > 2.0 { x - 2.0 } else { 0.0 }, h))
+            v.rect("line", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: h }, style: line })
+        }
+    }
+}
+
+fn confirm<M>(mut v: ui.View<M>, w: f32, h: f32, wrap: |Msg| -> M) {
+    let back = shade(mut v, 0.6)
+    let body = sheet(mut v)
+    let title = ink(mut v, 16.0, ui.FACE_SEMIBOLD, Z50)
+    let text = ink(mut v, 13.0, ui.FACE_REGULAR, Z400)
+    v.col("confirm", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: back, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 10.0, pad: ui.Insets.all(18.0), style: body }) { mut v =>
+            v.text("t", "Clear all history?", title)
+            v.text_box("d", "This removes every history entry. Your own images and upscayled files stay untouched.", .Fill, .Hug, text)
+            v.row("foot", ui.Box { w: .Fill, gap: 8.0, justify: ui.Justify.End }) { mut v =>
+                button(mut v, "no", "Cancel", 80.0, false, wrap(Msg.CancelClear))
+                let danger = chip(mut v, RED, 1.0)
+                v.button_box("yes", "Clear all", .Fixed { pt: 90.0 }, .Fixed { pt: 30.0 }, danger, wrap(Msg.ConfirmClear))
+            }
+        }
+    }
+}

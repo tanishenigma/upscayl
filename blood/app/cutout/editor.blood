@@ -1,0 +1,430 @@
+/// Background-removal screen: state and pure update. Work for the threads is
+/// queued in `todo`; requests to the rest of the app are queued in `out`.
+namespace upscayl.cutout
+
+pub const PRESETS: [u32; 6] = [0x09090bu32, 0xffffffu32, 0xf3efe8u32, 0x18181bu32, 0x14261cu32, 0x17235eu32]
+pub const MAX_RECENT: u64 = 3
+
+pub enum Msg {
+    Browse,
+    PickOutput,
+    Run,
+    Stop,
+    Reset,
+    ViewCutout,
+    ViewSlider,
+    TogglePeek,
+    Zoom { level: f32 },
+    ResetZoom,
+    Pan { begin: bool, x: f32, y: f32, w: f32, h: f32 },
+    Split { at: f32 },
+    Alpha,
+    Preset { i: u64 },
+    Recent { i: u64 },
+    ToggleCustom,
+    Hue { v: f32 },
+    Saturation { v: f32 },
+    Value { v: f32 },
+    Hex { text: str },
+    Feather { px: f32 },
+    ToggleShadow,
+    ShadowOpacity { v: f32 },
+    ShadowBlur { v: f32 },
+    ShadowOffset { v: f32 },
+    Save,
+    Export,
+    Send,
+    ShowSaved,
+    Dismiss,
+}
+
+/// What the app has to do for this screen.
+pub enum Out {
+    /// Open the file picker; answer with `open`.
+    PickImage,
+    /// Open the folder picker; answer with `set_output_dir`.
+    PickFolder,
+    /// Load `path` on the upscale screen, keeping its output folder.
+    SendToUpscayl { path: str, jpg_warning: bool },
+    History { input: str, output: str, width: u64, height: u64 },
+    ShowInFolder { path: str },
+    /// `alpha` or `#RRGGBB`, newest first.
+    Recents { colors: Vec<str> },
+}
+
+pub enum Todo {
+    Load { path: str, cutout: bool },
+    Run { input: str },
+    Stop,
+    Preview,
+    Save { original: bool },
+    Export,
+    Handoff,
+}
+
+@derive(Copy, Eq) pub enum Status { Empty, Ready, Processing, Complete, Failed }
+@derive(Copy, Eq) pub enum SaveState { Idle, Saving, Saved, Error }
+
+pub struct Picture {
+    id: ui.ImageId = ui.ImageId.none(),
+    w: u64 = 0,
+    h: u64 = 0,
+    bytes: u64 = 0,
+}
+
+pub struct State {
+    status: Status = Status.Empty,
+    input: str = "",
+    result: str = "",
+    before: Picture = Picture {},
+    after: Picture = Picture {},
+    stage: str = "",
+    error: str = "",
+    toast: str = "",
+    /// Folder chosen on this screen, else the remembered one, else the image's.
+    picked_dir: str = "",
+    remembered_dir: str = "",
+    busy_upscaling: bool = false,
+    output_is_jpg: bool = false,
+    slider: bool = false,
+    peek: bool = false,
+    zoom: f32 = 100.0,
+    /// Zoom anchor, 0..1: this is the pan, clamped by construction.
+    ax: f32 = 0.5,
+    ay: f32 = 0.5,
+    drag_x: f32 = 0.0,
+    drag_y: f32 = 0.0,
+    split: f32 = 0.5,
+    backdrop: Option<u32> = Option.None,
+    custom_open: bool = false,
+    hue: f32 = 0.0,
+    sat: f32 = 0.0,
+    val: f32 = 0.0,
+    hex: str = "#09090B",
+    feather: f32 = 0.0,
+    shadow: core.cutout.compose.Shadow = core.cutout.compose.Shadow {},
+    recent: Vec<str> = Vec.new(),
+    save: SaveState = SaveState.Idle,
+    saved_path: str = "",
+    saved_key: str = "",
+    exporting: bool = false,
+    sending: bool = false,
+    previewing: bool = false,
+    stale: bool = false,
+    /// Bumped per input, so late replies are dropped.
+    generation: u64 = 0,
+    todo: std.VecDeque<Todo> = std.VecDeque.new(),
+    out: std.VecDeque<Out> = std.VecDeque.new(),
+}
+
+pub fn valid_image(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".jfif") || p.ends_with(".webp")
+}
+
+pub fn output_dir(s: State) -> str {
+    if !s.picked_dir.is_empty() { return s.picked_dir.clone() }
+    if !s.remembered_dir.is_empty() { return s.remembered_dir.clone() }
+    if s.input.is_empty() { "" } else { core.paths.directory(s.input) }
+}
+
+/// `<stem>-no-background.png`
+pub fn file_name(s: State) -> str {
+    if s.input.is_empty() { return "" }
+    "${core.paths.strip_extension(core.paths.file_name(s.input))}-no-background.png"
+}
+
+pub fn look(s: State) -> core.cutout.compose.Look {
+    let fill = match s.backdrop {
+        .Some(rgb) => core.cutout.compose.Backdrop.Solid { rgb },
+        .None => core.cutout.compose.Backdrop.Alpha,
+    }
+    core.cutout.compose.Look { backdrop: fill, feather: s.feather, shadow: s.shadow }
+}
+
+fn look_key(s: State, original: bool) -> str {
+    let style = if original || core.cutout.compose.untouched(look(s)) {
+        "original"
+    } else {
+        let fill = match s.backdrop { .Some(c) => hex_of(c), .None => "alpha" }
+        let sh = if s.shadow.enabled { "${s.shadow.opacity},${s.shadow.blur},${s.shadow.offset}" } else { "off" }
+        "$fill|${(s.feather * 10.0).to_u64()}|$sh"
+    }
+    "${s.result}|${output_dir(s)}|$style"
+}
+
+/// The key of what a save would write now.
+pub fn save_key(s: State, original: bool) -> str { look_key(s, original) }
+
+pub fn unsaved(s: State) -> bool {
+    s.status == .Complete && !output_dir(s).is_empty() && s.saved_key != look_key(s, false)
+}
+
+pub fn hex_of(rgb: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for i in 0u32..6u32 {
+        let n = ((rgb >> (20u32 - i * 4u32)) & 15u32).to_u64()
+        out.push_byte(digits.byte(n))
+    }
+    out
+}
+
+pub fn parse_hex(text: str) -> Option<u32> {
+    if text.len() != 7 || text.byte(0) != 35u8 { return .None }
+    let out = 0u32
+    for i in 1u64..7u64 {
+        let b = text.byte(i)
+        let d = if b >= 48u8 && b <= 57u8 { b - 48u8 }
+            else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+            else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+            else { return .None }
+        out = out * 16u32 + d.to_u32()
+    }
+    .Some(out)
+}
+
+fn channel(x: f32) -> u32 { std.f32.round(x * 255.0).to_u64().to_u32() }
+
+fn hsv(h: f32, s: f32, v: f32) -> u32 {
+    let c = v * s
+    let k = h / 60.0
+    let sector = std.f32.floor(k).to_u64() % 6
+    let f = k - std.f32.floor(k)
+    let m = v - c
+    let up = m + c * f
+    let down = m + c * (1.0 - f)
+    let top = m + c
+    let (r, g, b) = if sector == 0 { (top, up, m) }
+        else if sector == 1 { (down, top, m) }
+        else if sector == 2 { (m, top, up) }
+        else if sector == 3 { (m, down, top) }
+        else if sector == 4 { (up, m, top) }
+        else { (top, m, down) }
+    (channel(r) << 16u32) | (channel(g) << 8u32) | channel(b)
+}
+
+/// A new input (picker, drop, or hand-in from another screen). "" resets.
+pub fn open(mut s: State, path: str) {
+    if !path.is_empty() && !valid_image(path) {
+        s.toast = "Drop one image file at a time. Folders are not supported here."
+        return
+    }
+    if s.status == .Processing { s.todo.push_back(.Stop) }
+    s.generation += 1
+    s.input = path.clone()
+    s.result = ""
+    s.status = if path.is_empty() { Status.Empty } else { Status.Ready }
+    s.stage = ""
+    s.error = ""
+    s.toast = ""
+    s.slider = false
+    s.peek = false
+    s.zoom = 100.0
+    s.ax = 0.5
+    s.ay = 0.5
+    s.split = 0.5
+    s.backdrop = Option.None
+    s.feather = 0.0
+    s.shadow = core.cutout.compose.Shadow {}
+    s.custom_open = false
+    s.picked_dir = ""
+    s.save = .Idle
+    s.saved_path = ""
+    s.saved_key = ""
+    s.exporting = false
+    s.sending = false
+    s.stale = false
+    if !path.is_empty() { s.todo.push_back(.Load { path: path.clone(), cutout: false }) }
+}
+
+pub fn set_output_dir(mut s: State, dir: str) { s.picked_dir = dir.clone() }
+
+fn remember(mut s: State, value: str) {
+    let next: Vec<str> = Vec.new()
+    next.push(value.clone())
+    for c in s.recent {
+        if next.len() < MAX_RECENT && std.text.ascii_lower_str(c) != std.text.ascii_lower_str(value) { next.push(c.clone()) }
+    }
+    let copy: Vec<str> = Vec.new()
+    for c in next { copy.push(c.clone()) }
+    s.recent = move next
+    s.out.push_back(.Recents { colors: move copy })
+}
+
+fn restyle(mut s: State) {
+    if s.status == .Complete { s.todo.push_back(.Preview) }
+}
+
+fn fill(mut s: State, value: Option<u32>) {
+    s.backdrop = value
+    if value is .Some(c) { s.hex = hex_of(c) }
+    restyle(mut s)
+}
+
+fn choose(mut s: State, value: Option<u32>) {
+    fill(mut s, value)
+    remember(mut s, match value { .Some(c) => hex_of(c), .None => "alpha" })
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    let complete = s.status == .Complete
+    match move msg {
+        .Browse => s.out.push_back(.PickImage)
+        .PickOutput => s.out.push_back(.PickFolder)
+        .Run => {
+            if s.status == .Ready || s.status == .Failed {
+                s.status = .Processing
+                s.stage = ""
+                s.error = ""
+                s.toast = ""
+                s.todo.push_back(.Run { input: s.input.clone() })
+            } else if s.status == .Empty {
+                s.toast = "Please select an image first"
+            }
+        }
+        .Stop => {
+            if s.status == .Processing { s.todo.push_back(.Stop) }
+        }
+        .Reset => open(mut s, "")
+        .ViewCutout => s.slider = false
+        .ViewSlider => {
+            if complete {
+                s.slider = true
+                s.zoom = 100.0
+            }
+        }
+        .TogglePeek => {
+            if complete { s.peek = !s.peek }
+        }
+        .Zoom { level } => {
+            s.zoom = std.num.max(100.0, std.num.min(level, 1000.0))
+            if s.zoom <= 100.0 {
+                s.ax = 0.5
+                s.ay = 0.5
+            }
+        }
+        .ResetZoom => {
+            s.zoom = 100.0
+            s.ax = 0.5
+            s.ay = 0.5
+        }
+        .Pan { begin, x, y, w, h } => {
+            let extra = s.zoom / 100.0 - 1.0
+            if !begin && extra > 0.0 && w > 0.0 && h > 0.0 {
+                s.ax = std.num.max(0.0, std.num.min(s.ax - (x - s.drag_x) / (extra * w), 1.0))
+                s.ay = std.num.max(0.0, std.num.min(s.ay - (y - s.drag_y) / (extra * h), 1.0))
+            }
+            s.drag_x = x
+            s.drag_y = y
+        }
+        .Split { at } => s.split = at
+        .Alpha => choose(mut s, .None)
+        .Preset { i } => {
+            if i < 6 { choose(mut s, .Some(PRESETS[i])) }
+        }
+        .Recent { i } => {
+            if i < s.recent.len() {
+                let value = s.recent[i].clone()
+                choose(mut s, parse_hex(value))
+            }
+        }
+        .ToggleCustom => {
+            s.custom_open = !s.custom_open
+            // Closing keeps the colour as a recent one.
+            if !s.custom_open && s.backdrop is .Some(c) { remember(mut s, hex_of(c)) }
+        }
+        .Hue { v } => {
+            s.hue = v
+            fill(mut s, .Some(hsv(s.hue, s.sat, s.val)))
+        }
+        .Saturation { v } => {
+            s.sat = v
+            fill(mut s, .Some(hsv(s.hue, s.sat, s.val)))
+        }
+        .Value { v } => {
+            s.val = v
+            fill(mut s, .Some(hsv(s.hue, s.sat, s.val)))
+        }
+        .Hex { text } => {
+            s.hex = text.clone()
+            if parse_hex(text) is .Some(c) {
+                s.backdrop = .Some(c)
+                restyle(mut s)
+            }
+        }
+        .Feather { px } => {
+            s.feather = std.num.max(0.0, std.num.min(px, 10.0))
+            restyle(mut s)
+        }
+        .ToggleShadow => {
+            s.shadow.enabled = !s.shadow.enabled
+            restyle(mut s)
+        }
+        .ShadowOpacity { v } => {
+            s.shadow.opacity = std.f32.round(v).to_u64()
+            restyle(mut s)
+        }
+        .ShadowBlur { v } => {
+            s.shadow.blur = std.f32.round(v).to_u64()
+            restyle(mut s)
+        }
+        .ShadowOffset { v } => {
+            s.shadow.offset = std.f32.round(v).to_u64()
+            restyle(mut s)
+        }
+        .Save => {
+            if unsaved(s) {
+                s.save = .Saving
+                s.todo.push_back(.Save { original: false })
+            }
+        }
+        .Export => {
+            if complete && !s.exporting {
+                s.exporting = true
+                s.todo.push_back(.Export)
+            }
+        }
+        .Send => {
+            if s.busy_upscaling {
+                s.toast = "Finish the current job first"
+            } else if complete && !s.sending {
+                s.sending = true
+                s.todo.push_back(.Handoff)
+            }
+        }
+        .ShowSaved => {
+            if !s.saved_path.is_empty() { s.out.push_back(.ShowInFolder { path: s.saved_path.clone() }) }
+        }
+        .Dismiss => s.toast = ""
+    }
+}
+
+/// One engine event of the current run.
+pub fn engine_event(mut s: State, move e: core.cutout.engine.Event) {
+    match move e {
+        .Progress { stage } => s.stage = stage.clone()
+        .Done { output, width, height } => {
+            s.result = output.clone()
+            s.status = .Complete
+            s.stage = ""
+            s.out.push_back(.History { input: s.input.clone(), output: output.clone(), width, height })
+            s.todo.push_back(.Load { path: output.clone(), cutout: true })
+            // The untouched cutout is saved at once.
+            if !output_dir(s).is_empty() {
+                s.save = .Saving
+                s.todo.push_back(.Save { original: true })
+            }
+        }
+        .Failed { message } => {
+            s.status = .Failed
+            s.stage = ""
+            s.error = message.clone()
+        }
+        .Cancelled => {
+            s.status = .Failed
+            s.stage = ""
+            s.error = "Background removal was cancelled."
+        }
+    }
+}

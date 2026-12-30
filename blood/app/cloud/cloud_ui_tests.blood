@@ -1,0 +1,133 @@
+namespace upscayl.cloud.tests
+
+@derive(Copy, Eq) enum App { Cloud(upscayl.cloud.Msg) }
+
+fn wrap(m: upscayl.cloud.Msg) -> App { .Cloud(m) }
+
+fn page(s: upscayl.cloud.State, mut v: ui.View<App>) { upscayl.cloud.draw(s, mut v, wrap) }
+
+fn on(mut _s: upscayl.cloud.State, move _m: App, mut _c: ui.Cmds<App>) {}
+
+test "the view lays out signed out and signed in" {
+    provide { ui.WindowHost } {
+        let w = ui.Scene.open<App>(512, 360.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        let s = upscayl.cloud.State {}
+        let _ = w.step_host_with(s, mut sh, page)
+        s.signed_in = true
+        s.can_enhance = true
+        s.uploading = true
+        s.items.push(core.cloud.Item { task: "t", index: 0, name: "a.png", model: "m", scale: "4", created: "2026-01-01T00:00:00Z", status: "Completed", result: "https://x/a.png" })
+        w.invalidate()
+        let _ = w.step_host_with(s, mut sh, page)
+    }
+}
+
+test "update guards, job and replies" {
+    let s = upscayl.cloud.State {}
+    upscayl.cloud.update(mut s, .Upload)
+    assert !s.busy && s.message == "Please select an image to upscale"
+    upscayl.cloud.update(mut s, .Face(2))
+    assert s.face == 0
+    s.input = upscayl.cloud.Input { image: "/a.png", width: 1000, height: 1000, output_dir: "/o" }
+    upscayl.cloud.update(mut s, .Model(1))
+    assert upscayl.cloud.cost(s) == 1
+    upscayl.cloud.update(mut s, .Upload)
+    assert s.busy && s.uploading && s.effects.len() == 1
+    upscayl.cloud.update(mut s, .Login)
+    assert s.effects.len() == 1
+    upscayl.cloud.update(mut s, .StopWaiting)
+    assert s.stop
+    upscayl.cloud.apply(mut s, .Idle)
+    assert !s.busy && !s.stop
+    upscayl.cloud.apply(mut s, .Account { account: core.cloud.Account { credits: .Some(3.0), pricing: core.cloud.Pricing { can_enhance: true, max_megapixels: 256.0 } } })
+    upscayl.cloud.update(mut s, .Face(2))
+    let j = upscayl.cloud.job(s)
+    assert j.model == "upscayl-lite-4x" && j.face == "max" && j.detail == "off"
+    upscayl.cloud.apply(mut s, .Session { signed_in: false, email: "", secure: true })
+    assert s.credits.is_none() && !s.can_enhance
+}
+
+fn drain(replies: std.sync.Channel<upscayl.cloud.Reply>, mut s: upscayl.cloud.State) {
+    while true {
+        match replies.try_recv() {
+            .Ok(r) => upscayl.cloud.apply(mut s, move r),
+            .Err(_) => break,
+        }
+    }
+}
+
+fn run(mut client: core.cloud.Client, mut s: upscayl.cloud.State, replies: std.sync.Channel<upscayl.cloud.Reply>,
+    progress: std.sync.Channel<str>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    while s.effects.len() > 0 {
+        let .Some(request) = s.effects.pop_front() else { break }
+        upscayl.cloud.handle(mut client, move request, replies, progress, stop)
+        drain(replies, mut s)
+    }
+}
+
+fn scenario(tmp: str, replies: std.sync.Channel<upscayl.cloud.Reply>, progress: std.sync.Channel<str>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let script = "core/testdata/fake_cloud.py"
+    for p in ["../core/testdata/fake_cloud.py", "testdata/fake_cloud.py", "blood/core/testdata/fake_cloud.py"] {
+        if std.sys.Fs.exists(p)? { script = p.clone() }
+    }
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, tmp.clone())
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    let server = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.with_capacity(64)
+    let _ = try {
+        server.read_stdout_within(mut out, 10_000_000_000)?
+    } catch {
+        e => {
+            server.abort()
+            fail e
+        },
+    }
+    let port = try { out.to_str()?.trim() } catch { _ => "" }
+    let client = core.cloud.Client { cfg: core.cloud.fake("http://127.0.0.1:$port"), keyring: "$tmp/secret-tool", opener: "$tmp/browser" }
+    let s = upscayl.cloud.State {}
+    let image = "$tmp/a.png"
+    let wrote = try { std.sys.Fs.write(image, [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 1u8])?; true } catch { _ => false }
+    s.input = upscayl.cloud.Input { image, width: 10, height: 10, output_dir: tmp.clone() }
+    upscayl.cloud.update(mut s, .Login)
+    run(mut client, mut s, replies, progress, stop)
+    let signed = s.signed_in && s.email == "test@example.invalid" && (s.credits ?? 0.0) == 10.0 && !s.busy
+    upscayl.cloud.update(mut s, .Upload)
+    run(mut client, mut s, replies, progress, stop)
+    let uploaded = s.message.starts_with("Saved ")
+    upscayl.cloud.update(mut s, .History)
+    run(mut client, mut s, replies, progress, stop)
+    upscayl.cloud.update(mut s, .More)
+    run(mut client, mut s, replies, progress, stop)
+    let listed = s.items.len() == 15 && s.next.is_none()
+    upscayl.cloud.update(mut s, .Download(0))
+    run(mut client, mut s, replies, progress, stop)
+    let saved = s.message.ends_with("_upscayl_cloud.png")
+    upscayl.cloud.update(mut s, .Logout)
+    run(mut client, mut s, replies, progress, stop)
+    server.abort()
+    assert wrote && signed
+    assert uploaded && listed && saved
+    assert !s.signed_in && s.items.len() == 0
+}
+
+test "panel drives the worker against the fake server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ups-cloud-ui")?
+        let tmp = "${dir.path()}"
+        let replies = std.sync.Channel<upscayl.cloud.Reply>.new(0)
+        let progress = std.sync.Channel<str>.new(0)
+        let stop = std.sync.Channel<bool>.new(1)
+        let ok = try { scenario(tmp, replies, progress, stop)?; true } catch { std.sys.IoError { .. } => false }
+        replies.close_drain { move _ => {} }
+        progress.close_drain { move _ => {} }
+        stop.close_drain { move _ => {} }
+        dir.close()?
+        assert ok
+    }
+}

@@ -1,0 +1,28 @@
+# Packages the tree made by ../build.sh (no compiling inside flatpak). From here:
+#   flatpak-builder --user --force-clean ../dist/flatpak-build org.upscayl.UpscaylBlood.yml
+app-id: org.upscayl.UpscaylBlood
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+command: upscayl-blood
+finish-args:
+  - --device=dri
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Notifications
+modules:
+  - name: upscayl-blood
+    buildsystem: simple
+    build-options:
+      strip: false
+      no-debuginfo: true
+    build-commands:
+      - mkdir -p /app/bin /app/lib /app/share
+      - cp -a lib/upscayl-blood /app/lib/
+      - install -m755 bin/upscayl-blood /app/bin/
+      - cp -a share/. /app/share/
+    sources:
+      - type: dir
+        path: ../dist/upscayl-blood-0.1.0-linux-x86_64/usr

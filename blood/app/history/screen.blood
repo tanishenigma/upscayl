@@ -1,0 +1,349 @@
+/// History screen state (RC/history/*, history-atom.ts). `update` is pure; it
+/// queues effects that `pump` (work.blood) runs.
+namespace history_view
+
+pub const TABS: [str; 5] = ["Cloud", "All", "Upscayl", "Batch", "Background Remove"]
+pub const CLOUD: u64 = 0
+
+@derive(Copy, Eq) pub enum Msg {
+    Tab(u64),
+    Sort(bool),
+    Page(u64),
+    BatchPage(u64),
+    Retry,
+    /// Card `index` of the main grid, or of the open batch when `batch`.
+    Open { batch: bool, index: u64 },
+    OpenFile { batch: bool, index: u64 },
+    ShowInFolder { batch: bool, index: u64 },
+    Remove { batch: bool, index: u64 },
+    ShowBatchFolder,
+    Close,
+    AskClear,
+    ConfirmClear,
+    CancelClear,
+    ChooseOriginal,
+    Split(f32),
+    /// Swallows clicks on a dialog.
+    Nothing,
+}
+
+pub enum Effect {
+    Query,
+    QueryBatch,
+    DeleteOne { id: i64 },
+    DeleteBatch { batch: str },
+    Clear,
+    Decode { path: str, side: u32 },
+    /// xdg-open a file or folder.
+    Launch { path: str },
+}
+
+/// A decoded image on the window, or the reason there is none yet.
+pub struct Shot {
+    path: str,
+    side: u32,
+    /// 0 waiting, 1 ready, 2 missing or unreadable.
+    state: u64 = 0,
+    id: ui.ImageId = ui.ImageId.none(),
+    w: u64 = 0,
+    h: u64 = 0,
+    full_w: u64 = 0,
+    full_h: u64 = 0,
+}
+
+pub struct Batch {
+    id: str,
+    page: u64 = 0,
+    pages: u64 = 0,
+    items: Vec<history.Entry> = Vec.new(),
+}
+
+pub struct Viewer {
+    title: str,
+    detail: str,
+    original: str,
+    output: str,
+    cutout: bool,
+}
+
+pub struct Screen {
+    pub tab: u64 = 1,
+    pub oldest: bool = false,
+    pub page: u64 = 0,
+    pub pages: u64 = 0,
+    pub items: Vec<history.Entry> = Vec.new(),
+    pub loading: bool = true,
+    pub error: str = "",
+    pub confirm: bool = false,
+    pub batch: Option<Batch> = Option.None,
+    pub viewer: Option<Viewer> = Option.None,
+    pub split: f32 = 0.5,
+    /// Added to the UTC timestamps for the card dates.
+    pub utc_offset_ms: i64 = 0,
+    /// Set when the user asked to pick an original; the app answers with `set_original`.
+    pub wants_original: bool = false,
+    shots: Vec<Shot> = Vec.new(),
+    effects: std.VecDeque<Effect> = std.VecDeque.new(),
+}
+
+/// A screen that loads its first page on the next `pump`.
+pub fn open() -> Screen {
+    let s = Screen {}
+    refresh(mut s)
+    s
+}
+
+/// Call when history entries were added, and each time the screen is shown.
+pub fn refresh(mut s: Screen) {
+    s.effects.push_back(.Query)
+    if s.batch.is_some() { s.effects.push_back(.QueryBatch) }
+}
+
+/// The path picked after `wants_original`.
+pub fn set_original(mut s: Screen, path: str) {
+    s.wants_original = false
+    if s.viewer is .Some(v) {
+        let next = Viewer { title: v.title.clone(), detail: v.detail.clone(), original: path.clone(), output: v.output.clone(), cutout: v.cutout }
+        s.viewer = .Some(move next)
+        want(mut s, path, 2048u32)
+    }
+}
+
+pub fn filter_of(tab: u64) -> history.Filter {
+    match tab {
+        2 => .Upscayl,
+        3 => .Batch,
+        4 => .RemoveBackground,
+        _ => .All,
+    }
+}
+
+pub fn find_shot(s: Screen, path: str, side: u32) -> Option<u64> {
+    for i in 0..s.shots.len() {
+        if s.shots[i].side == side && s.shots[i].path == path { return .Some(i) }
+    }
+    Option.None
+}
+
+/// Queues a decode unless one is known. A missing file is tried again.
+pub fn want(mut s: Screen, path: str, side: u32) {
+    if find_shot(s, path, side) is .Some(i) {
+        if s.shots[i].state != 2 { return }
+        s.shots[i].state = 0
+    } else {
+        s.shots.push(Shot { path: path.clone(), side })
+    }
+    s.effects.push_back(.Decode { path: path.clone(), side })
+}
+
+fn copy_entry(e: history.Entry) -> history.Entry {
+    history.Entry {
+        id: e.id, kind: e.kind.clone(), input_path: e.input_path.clone(), output_path: e.output_path.clone(),
+        model: e.model.clone(), scale: e.scale.clone(), batch_id: e.batch_id.clone(),
+        created_at: e.created_at, batch_count: e.batch_count,
+    }
+}
+
+fn entry_at(s: Screen, batch: bool, i: u64) -> Option<history.Entry> {
+    if batch {
+        if s.batch is .Some(b) && i < b.items.len() { return .Some(copy_entry(b.items[i])) }
+    } else if i < s.items.len() {
+        return .Some(copy_entry(s.items[i]))
+    }
+    Option.None
+}
+
+fn restart(mut s: Screen) {
+    s.page = 0
+    s.pages = 0
+    s.items = Vec.new()
+    s.error = ""
+    s.loading = s.tab != CLOUD
+    if s.tab != CLOUD { s.effects.push_back(.Query) }
+}
+
+pub fn update(mut s: Screen, msg: Msg) {
+    match msg {
+        .Tab(t) => {
+            if t != s.tab && t < 5 {
+                s.tab = t
+                restart(mut s)
+            }
+        }
+        .Sort(oldest) => {
+            if oldest != s.oldest {
+                s.oldest = oldest
+                restart(mut s)
+            }
+        }
+        .Page(n) => {
+            if n != s.page && n < s.pages {
+                s.page = n
+                s.effects.push_back(.Query)
+            }
+        }
+        .BatchPage(n) => {
+            if s.batch is .Some(b) && n < b.pages {
+                let next = Batch { id: b.id.clone(), page: n, pages: b.pages }
+                s.batch = .Some(move next)
+                s.effects.push_back(.QueryBatch)
+            }
+        }
+        .Retry => {
+            s.error = ""
+            s.loading = true
+            refresh(mut s)
+        }
+        .Open { batch, index } => {
+            if entry_at(s, batch, index) is .Some(e) {
+                if e.batch_count > 0 {
+                    s.batch = .Some(Batch { id: e.batch_id.clone() })
+                    s.effects.push_back(.QueryBatch)
+                } else {
+                    let found = find_shot(s, e.output_path, history.THUMB)
+                    if found is .Some(k) && s.shots[k].state == 2 { return }
+                    s.split = 0.5
+                    s.viewer = .Some(Viewer {
+                        title: core.paths.file_name(e.input_path),
+                        detail: summary(e, s.utc_offset_ms),
+                        original: e.input_path.clone(),
+                        output: e.output_path.clone(),
+                        cutout: e.kind == "remove-background",
+                    })
+                    want(mut s, e.output_path, 2048u32)
+                    want(mut s, e.input_path, 2048u32)
+                }
+            }
+        }
+        .OpenFile { batch, index } => {
+            if entry_at(s, batch, index) is .Some(e) { s.effects.push_back(.Launch { path: e.output_path.clone() }) }
+        }
+        .ShowInFolder { batch, index } => {
+            if entry_at(s, batch, index) is .Some(e) { s.effects.push_back(.Launch { path: core.paths.directory(e.output_path) }) }
+        }
+        .ShowBatchFolder => {
+            if s.batch is .Some(b) && b.items.len() > 0 { s.effects.push_back(.Launch { path: core.paths.directory(b.items[0].output_path) }) }
+        }
+        .Remove { batch, index } => {
+            if entry_at(s, batch, index) is .Some(e) {
+                if e.batch_count > 0 {
+                    s.effects.push_back(.DeleteBatch { batch: e.batch_id.clone() })
+                } else {
+                    s.effects.push_back(.DeleteOne { id: e.id })
+                }
+                refresh(mut s)
+            }
+        }
+        .Close => {
+            if s.viewer.is_some() {
+                s.viewer = Option.None
+                s.wants_original = false
+            } else {
+                s.batch = Option.None
+            }
+        }
+        .AskClear => {
+            if s.items.len() > 0 { s.confirm = true }
+        }
+        .CancelClear => s.confirm = false
+        .ConfirmClear => {
+            if s.confirm {
+                s.confirm = false
+                s.effects.push_back(.Clear)
+                refresh(mut s)
+            }
+        }
+        .ChooseOriginal => s.wants_original = true
+        .Split(r) => s.split = r
+        .Nothing => {}
+    }
+}
+
+/// Applies a query result. An emptied later page steps back.
+pub fn loaded(mut s: Screen, move p: history.Page) {
+    s.loading = false
+    s.error = ""
+    if s.page > 0 && p.items.len() == 0 {
+        s.page = if p.page_count > 0 { p.page_count - 1 } else { 0u64 }
+        s.effects.push_back(.Query)
+        return
+    }
+    let history.Page { items, page_count } = move p
+    s.pages = page_count
+    s.items = move items
+    for i in 0..s.items.len() {
+        if s.items[i].batch_count == 0 {
+            let path = s.items[i].output_path.clone()
+            want(mut s, path, history.THUMB)
+        }
+    }
+}
+
+/// Applies the open batch's query result; an empty batch closes.
+pub fn loaded_batch(mut s: Screen, move p: history.Page) {
+    if s.batch is .Some(b) {
+        let number = b.page
+        let id = b.id.clone()
+        if p.items.len() == 0 {
+            if number == 0 {
+                s.batch = Option.None
+            } else {
+                s.batch = .Some(Batch { id, page: number - 1 })
+                s.effects.push_back(.QueryBatch)
+            }
+            return
+        }
+        let history.Page { items, page_count } = move p
+        for i in 0..items.len() {
+            let path = items[i].output_path.clone()
+            want(mut s, path, history.THUMB)
+        }
+        s.batch = .Some(Batch { id, page: number, pages: page_count, items: move items })
+    }
+}
+
+/// `DD.MM.YYYY`.
+pub fn date(ms: i64) -> str {
+    let d = std.time.civil_from_days(std.num.max(0i64, ms) / 86_400_000)
+    "${two(d.day.to_u64())}.${two(d.month.to_u64())}.${d.year}"
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn kind_label(kind: str) -> str {
+    match kind {
+        "double-upscayl" => "Double Upscayl",
+        "batch-upscayl" => "Batch Upscayl",
+        "remove-background" => "Remove background",
+        _ => "Upscayl",
+    }
+}
+
+/// Kind, date, model and scale. Entries without a model have neither detail.
+pub fn summary(e: history.Entry, offset_ms: i64) -> str {
+    let out = "${kind_label(e.kind)} · ${date(e.created_at + offset_ms)}"
+    if !e.model.is_empty() {
+        out = "$out · ${e.model}"
+        if !e.scale.is_empty() { out = "$out · ${e.scale}x" }
+    }
+    out
+}
+
+/// Pager entries, 0-based; -1 is an ellipsis (history-card.tsx pageNumbers).
+pub fn page_numbers(page: u64, count: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    if count <= 7 {
+        for i in 0..count { out.push(i.to_i64()) }
+        return out
+    }
+    let p = page.to_i64()
+    let last = count.to_i64() - 1
+    if p <= 3 {
+        for n in [0i64, 1i64, 2i64, 3i64, 4i64, -1i64, last] { out.push(n) }
+    } else if p >= last - 3 {
+        for n in [0i64, -1i64, last - 4, last - 3, last - 2, last - 1, last] { out.push(n) }
+    } else {
+        for n in [0i64, -1i64, p - 1, p, p + 1, -1i64, last] { out.push(n) }
+    }
+    out
+}

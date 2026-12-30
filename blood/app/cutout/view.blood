@@ -1,0 +1,270 @@
+/// The screen itself. `view` is the only entry point the app draws.
+namespace upscayl.cutout
+
+const PANEL_W: f32 = 300.0
+
+fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+fn ink(mut v: ui.View<Msg>, size: f32, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: ui.Font { size_pt: size, face: ui.FACE_REGULAR } })
+}
+
+fn centered(mut v: ui.View<Msg>, size: f32, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: ui.Font { size_pt: size, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center } })
+}
+
+fn panel(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(0x27272au32, 0.9)), border: .Some(rgb(0xffffffu32, 0.09)), border_w: 1.0, radius, clip_children: true })
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if on { 0x52525bu32 } else { 0x3f3f46u32 }, if on { 1.0 } else { 0.55 })), hover_bg: .Some(rgb(0x71717bu32, 0.9)),
+        radius: 10.0, color: .Some(rgb(0xfafafau32, 1.0)), font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center },
+    })
+    v.button_box(key, label, w, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+/// A filled, clickable colour square.
+fn swatch(mut v: ui.View<Msg>, i: u64, color: u32, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(color, 1.0)), radius: 8.0, border_w: if on { 2.0 } else { 1.0 },
+        border: .Some(rgb(0xffffffu32, if on { 0.9 } else { 0.15 })),
+    })
+    v.col_ix(i, ui.Box { w: .Fixed { pt: 32.0 } }) { mut v =>
+        v.button_box("s", "", .Fill, .Fixed { pt: 30.0 }, st, move msg)
+    }
+}
+
+fn slide(mut v: ui.View<Msg>, key: str, label: str, value: f32, max: f32, step: f32, text: str, send: |f32| -> Msg) {
+    let dim = ink(mut v, 12.0, 0x9f9fa9u32)
+    v.text("${key}l", "$label  $text", dim)
+    ui.kit.slider(mut v, key, label, value, ui.kit.SliderSpec { min: 0.0, max, step, width: PANEL_W - 52.0 }, .Dark, send)
+}
+
+/// A path cut from the front so its end stays readable.
+fn tail(text: str, max: u64) -> str {
+    let n = 0u64
+    for _ in text.chars() { n += 1 }
+    if n <= max { return text.clone() }
+    let at = 0u64
+    let out = "..."
+    for c in text.chars() {
+        if at >= n - max { out.push_char(c) }
+        at += 1
+    }
+    out
+}
+
+fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit = if bytes < 1048576 { 1024u64 } else { 1048576u64 }
+    let t = (bytes * 10 + unit / 2) / unit
+    "${t / 10}.${t % 10} ${if unit == 1024 { "KB" } else { "MB" }}"
+}
+
+fn fit(w: u64, h: u64, bw: f32, bh: f32) -> (f32, f32) {
+    if w == 0 || h == 0 || !(bw > 0.0) || !(bh > 0.0) { return (0.0, 0.0) }
+    let k = std.num.min(bw / w.to_f32(), bh / h.to_f32())
+    (w.to_f32() * k, h.to_f32() * k)
+}
+
+/// The whole screen in a `width`x`height` area. Scope it into the app's view:
+/// `v.scope("cutout", |move m| Msg.Cutout(move m), |mut v| view(s, mut v, w, h))`.
+pub fn view(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
+    v.key(.Char { ch: 114u32 }, ui.Mods {}, .Run)
+    v.key(.Space, ui.Mods {}, .TogglePeek)
+    v.row("cutout", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 8.0 }) { mut v =>
+        controls(s, mut v)
+        stage(s, mut v, width - PANEL_W - 8.0, height)
+    }
+}
+
+fn controls(s: State, mut v: ui.View<Msg>) {
+    let side = panel(mut v, 24.0)
+    let head = ink(mut v, 15.0, 0xfafafau32)
+    let dim = ink(mut v, 12.0, 0x9f9fa9u32)
+    v.col("panel", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0), style: side }) { mut v =>
+        v.scroll("steps", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.text("s1", "Step 1  Select Image", head)
+            button(mut v, "browse", if s.input.is_empty() { "Drop or browse an image" } else { "Choose another image" }, false, .Fill, .Browse)
+            if !s.input.is_empty() { v.text("name", tail(core.paths.file_name(s.input), 36), dim) }
+            if s.status == .Complete { adjust(s, mut v) }
+            v.text("s3", if s.status == .Complete { "Step 3  Set Output Folder" } else { "Step 2  Set Output Folder" }, head)
+            let dir = output_dir(s)
+            button(mut v, "folder", if dir.is_empty() { "Choose Folder" } else { "Change Folder" }, false, .Fill, .PickOutput)
+            v.text("dir", if dir.is_empty() { "Defaults to Image's path" } else { tail(dir, 38) }, dim)
+        }
+        actions(s, mut v)
+    }
+}
+
+fn adjust(s: State, mut v: ui.View<Msg>) {
+    let head = ink(mut v, 15.0, 0xfafafau32)
+    let dim = ink(mut v, 12.0, 0x9f9fa9u32)
+    v.text("s2", "Step 2  Adjust Cutout", head)
+    v.text("fill", "Backdrop Fill  ${match s.backdrop { .Some(c) => hex_of(c), .None => "ALPHA" }}", dim)
+    v.row("presets", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        v.col("alpha", ui.Box { w: .Fixed { pt: 48.0 } }) { mut v =>
+            button(mut v, "a", "Alpha", s.backdrop.is_none(), .Fill, .Alpha)
+        }
+        for i in 0..6u64 {
+            swatch(mut v, i, PRESETS[i], s.backdrop is .Some(c) && c == PRESETS[i], .Preset { i })
+        }
+    }
+    button(mut v, "custom", if s.custom_open { "Close custom color" } else { "Custom color" }, s.custom_open, .Fill, .ToggleCustom)
+    if s.custom_open {
+        slide(mut v, "hue", "Hue", s.hue, 360.0, 1.0, "${s.hue.to_u64()}", |x| Msg.Hue { v: x })
+        slide(mut v, "sat", "Saturation", s.sat, 1.0, 0.01, "${(s.sat * 100.0).to_u64()}", |x| Msg.Saturation { v: x })
+        slide(mut v, "val", "Brightness", s.val, 1.0, 0.01, "${(s.val * 100.0).to_u64()}", |x| Msg.Value { v: x })
+        v.field("hex", "Hex color", s.hex, ui.FieldSpec {}, |move text| Msg.Hex { text: move text })
+    }
+    if !s.recent.is_empty() {
+        v.row("recent", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            for i in 0..s.recent.len() {
+                if parse_hex(s.recent[i]) is .Some(c) {
+                    swatch(mut v, i, c, false, .Recent { i })
+                } else {
+                    v.col_ix(i, ui.Box { w: .Fixed { pt: 48.0 } }) { mut v =>
+                        button(mut v, "r", "Alpha", false, .Fill, .Recent { i })
+                    }
+                }
+            }
+        }
+    }
+    let tenths = std.f32.round(s.feather * 10.0).to_u64()
+    slide(mut v, "feather", "Edge Feathering", s.feather, 10.0, 0.1, "${tenths / 10}.${tenths % 10} px", |x| Msg.Feather { px: x })
+    button(mut v, "shadow", if s.shadow.enabled { "Shadow: On" } else { "Shadow: Off" }, s.shadow.enabled, .Fill, .ToggleShadow)
+    if s.shadow.enabled {
+        slide(mut v, "opacity", "Opacity", s.shadow.opacity.to_f32(), 100.0, 1.0, "${s.shadow.opacity}", |x| Msg.ShadowOpacity { v: x })
+        slide(mut v, "blur", "Blur", s.shadow.blur.to_f32(), 100.0, 1.0, "${s.shadow.blur}", |x| Msg.ShadowBlur { v: x })
+        slide(mut v, "offset", "Offset", s.shadow.offset.to_f32(), 100.0, 1.0, "${s.shadow.offset}", |x| Msg.ShadowOffset { v: x })
+    }
+}
+
+fn actions(s: State, mut v: ui.View<Msg>) {
+    let dim = ink(mut v, 12.0, 0x9f9fa9u32)
+    if s.status == .Complete {
+        let dir = output_dir(s)
+        let note = if dir.is_empty() { "Choose an output folder to save" }
+            else if s.save == .Saving { "Saving..." }
+            else if s.save == .Error { "Couldn't save the image" }
+            else if unsaved(s) { "Unsaved changes" }
+            else { "Saved to ${tail(core.paths.file_name(core.paths.directory(s.saved_path)), 24)}" }
+        v.text("saved", note, dim)
+        v.row("save", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            button(mut v, "save", "Save", unsaved(s), .Fill, .Save)
+        }
+        if !s.saved_path.is_empty() { button(mut v, "show", "Show in folder", false, .Fill, .ShowSaved) }
+        button(mut v, "send", if s.busy_upscaling { "Finish the current job first" } else if s.sending { "Preparing..." } else { "Send to Upscayl" }, false, .Fill, .Send)
+        button(mut v, "export", if s.exporting { "Exporting..." } else { "Export PNG" }, false, .Fill, .Export)
+    } else if s.status == .Processing {
+        button(mut v, "stop", "STOP", true, .Fill, .Stop)
+    } else {
+        v.text("offline", "Processing stays offline on your device.", dim)
+        button(mut v, "run", if s.status == .Failed { "Try again" } else { "Remove background" }, s.status != .Empty, .Fill, .Run)
+    }
+}
+
+fn status_text(s: State) -> str {
+    match s.status {
+        .Empty => "No image selected",
+        .Ready => "Ready",
+        .Processing => {
+            if s.stage == "removing-background" { "Removing background..." }
+            else if s.stage == "saving" { "Finishing PNG..." }
+            else { "Preparing image..." }
+        }
+        .Complete => "Background removed",
+        .Failed => "Error",
+    }
+}
+
+fn stage(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let back = panel(mut v, 24.0)
+    let title = centered(mut v, 20.0, 0xfafafau32)
+    let sub = centered(mut v, 13.0, 0x9f9fa9u32)
+    let box = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 8.0, pad: ui.Insets.all(12.0), style: back, align: ui.Align.Center, justify: ui.Justify.Center }
+    v.col("stage", box) { mut v =>
+        if s.status == .Empty {
+            v.on_click(.Browse)
+            v.text_box("t", "Drop an image", .Fill, .Hug, title)
+            v.text_box("a", "or click to browse from your computer", .Fill, .Hug, sub)
+            v.text_box("b", "PNG · JPG · WEBP. Cutouts are saved as transparent PNG files.", .Fill, .Hug, sub)
+        } else {
+            v.text_box("status", status_text(s), .Fill, .Hug, sub)
+            picture(s, mut v, w - 24.0, h - 150.0)
+            if s.status == .Failed {
+                v.text_box("why", "We couldn't remove that background", .Fill, .Hug, title)
+                v.text_box("err", tail(s.error, 160), .Fill, .Hug, sub)
+            }
+            toolbar(s, mut v)
+            info(s, mut v)
+        }
+        if !s.toast.is_empty() {
+            let st = v.style(ui.Style { bg: .Some(rgb(0x18181bu32, 1.0)), border: .Some(rgb(0xffffffu32, 0.2)), border_w: 1.0, radius: 10.0 })
+            v.col("toast", ui.Box { w: .Fill, pad: ui.Insets.all(8.0), style: st }) { mut v =>
+                v.on_click(.Dismiss)
+                v.text_box("m", s.toast, .Fill, .Hug, sub)
+            }
+        }
+    }
+}
+
+fn picture(s: State, mut v: ui.View<Msg>, bw: f32, bh: f32) {
+    let cut = s.status == .Complete && !s.peek && !s.after.id.is_none()
+    let shown = if cut { s.after.id } else { s.before.id }
+    let (w, h) = fit(s.before.w, s.before.h, bw, bh)
+    let clip = v.style(ui.Style { clip_children: true })
+    if shown.is_none() || w <= 0.0 {
+        let sub = centered(mut v, 13.0, 0x9f9fa9u32)
+        v.text_box("wait", if s.before.w == 0 { "Loading image..." } else { "Preview unavailable" }, .Fill, .Hug, sub)
+        return
+    }
+    if s.slider && s.status == .Complete && !s.after.id.is_none() {
+        let x = w * s.split
+        let line = v.style(ui.Style { bg: .Some(rgb(0xd4d4d8u32, 0.85)) })
+        v.stack("compare", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            v.on_drag(|ev| Option<Msg>.Some(Msg.Split { at: ev.ratio_x() }))
+            v.image("after", ui.Size { w, h }, s.after.id)
+            v.col("left", ui.Box { w: .Fixed { pt: x }, h: .Fixed { pt: h }, style: clip }) { mut v =>
+                v.image("before", ui.Size { w, h }, s.before.id)
+            }
+            v.row("divider", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                v.rect("gap", ui.Box.fixed(if x > 1.0 { x - 1.0 } else { 0.0 }, h))
+                v.rect("line", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: h }, style: line })
+            }
+        }
+        return
+    }
+    let zoomed = v.style(ui.Style { scale: s.zoom / 100.0, anchor_x: s.ax, anchor_y: s.ay })
+    v.col("canvas", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: clip }) { mut v =>
+        v.on_drag(|ev| Option<Msg>.Some(Msg.Pan { begin: ev.kind == .Start, x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h }))
+        v.image_styled("image", ui.Size { w, h }, shown, zoomed)
+    }
+}
+
+fn toolbar(s: State, mut v: ui.View<Msg>) {
+    let done = s.status == .Complete
+    v.row("toolbar", ui.Box { w: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
+        if done {
+            button(mut v, "cut", "Cutout View", !s.slider, .Fixed { pt: 90.0 }, .ViewCutout)
+            button(mut v, "slide", "Slider View", s.slider, .Fixed { pt: 90.0 }, .ViewSlider)
+            button(mut v, "orig", if s.peek { "Show Cutout" } else { "Show Original" }, s.peek, .Fixed { pt: 100.0 }, .TogglePeek)
+        }
+        if !s.slider {
+            ui.kit.slider(mut v, "zoom", "Zoom", s.zoom, ui.kit.SliderSpec { min: 100.0, max: 1000.0, step: 10.0, width: 120.0 }, .Dark, |x| Msg.Zoom { level: x })
+            button(mut v, "reset", "${s.zoom.to_u64()}%", false, .Fixed { pt: 56.0 }, .ResetZoom)
+        }
+        button(mut v, "over", "Start over", false, .Fixed { pt: 80.0 }, .Reset)
+    }
+}
+
+fn info(s: State, mut v: ui.View<Msg>) {
+    let dim = centered(mut v, 11.0, 0x9f9fa9u32)
+    let ext = std.text.ascii_upper_str(core.paths.extension(s.input))
+    let format = if ext.len() > 1 { ext[1..ext.len()].clone() } else { "-" }
+    let tenths = (s.before.w * s.before.h + 50_000) / 100_000
+    v.text_box("info", "${s.before.w} × ${s.before.h} px · ${tenths / 10}.${tenths % 10} MP · ${size_text(s.before.bytes)} · $format", .Fill, .Hug, dim)
+    v.text_box("where", tail(s.input, 90), .Fill, .Hug, dim)
+}

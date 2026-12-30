@@ -1,0 +1,141 @@
+/// Languages (translations-atom.ts, language-switcher.tsx) and the font each
+/// one needs. Latin, Cyrillic and Vietnamese use the system sans-serif. The
+/// scripts it lacks get their own face slots, registered once at start.
+namespace upscayl
+
+/// Codes in the order the switcher shows them (sorted by label).
+pub const LANGUAGES: [str; 17] = ["id", "caVAL", "de", "en", "es", "fr", "hu", "pl", "pt", "ptBR", "vi", "tr", "ru", "uk", "ar", "ja", "zh"]
+
+pub fn language_label(code: str) -> str {
+    match code {
+        "ar" => "العربية",
+        "tr" => "Türkçe",
+        "ru" => "Русский",
+        "uk" => "Українська",
+        "ja" => "日本語",
+        "zh" => "简体中文",
+        "es" => "Español",
+        "fr" => "Français",
+        "de" => "Deutsch",
+        "vi" => "Tiếng Việt",
+        "pt" => "Português (Portugal)",
+        "ptBR" => "Português (Brasil)",
+        "id" => "Bahasa Indonesia",
+        "caVAL" => "Català (Valencià)",
+        "hu" => "Magyar",
+        "pl" => "Polski",
+        _ => "English",
+    }
+}
+
+/// First of the four face slots (regular to bold) for a language, 0 = system.
+pub fn face_base(code: str) -> u8 {
+    match code {
+        "ja" => 16u8,
+        "zh" => 20u8,
+        "ar" => 24u8,
+        _ => 0u8,
+    }
+}
+
+pub fn is_rtl(code: str) -> bool { code == "ar" }
+
+/// Registers the script faces. Returns the families that could not be found.
+pub fn register_fonts(mut sh: ui.Window) -> Vec<str> needs { ui.WindowHost } {
+    let missing: Vec<str> = Vec.new()
+    for code in ["ja", "zh", "ar"] {
+        let family = match code {
+            "ja" => "Noto Sans CJK JP",
+            "zh" => "Noto Sans CJK SC",
+            _ => "Noto Sans Arabic",
+        }
+        let base = face_base(code)
+        for w in 0u8..4u8 {
+            if !sh.font(base + w, family, w) {
+                missing.push(family.clone())
+                break
+            }
+        }
+    }
+    missing
+}
+
+/// The locale strings carry emoji the text engine cannot draw; drop them.
+pub fn plain(text: str) -> str {
+    let out = ""
+    let dropped = false
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 0x1f000u32 || u == 0x2705u32 || u == 0xfe0fu32 {
+            dropped = true
+        } else {
+            out.push_char(c)
+        }
+    }
+    if !dropped { return out }
+    while out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+    while out.starts_with(" ") { out = out[1..out.len()].clone() }
+    out
+}
+
+/// The text engine shapes a whole line in the direction of its first letter and
+/// has no bidi pass, so in an Arabic line Latin words and numbers come out
+/// backwards. Reversing those runs first cancels that. Brackets are swapped
+/// because the Arabic face lacks them and the fallback face does not mirror.
+pub fn rtl_fix(text: str) -> str {
+    let out = ""
+    let run: Vec<std.text.Char> = Vec.new()
+    let gap: Vec<std.text.Char> = Vec.new()
+    for c in text.chars() {
+        let u: u32 = c
+        let strong = (u >= 48u32 && u <= 57u32) || (u >= 65u32 && u <= 90u32) || (u >= 97u32 && u <= 122u32) || u == 37u32
+        let joins = u == 32u32 || u == 46u32 || u == 45u32 || u == 95u32 || u == 47u32 || u == 58u32 || u == 43u32 || u == 215u32
+        if strong {
+            for g in gap { run.push(g) }
+            gap = Vec.new()
+            run.push(c)
+        } else if joins && run.len() > 0 {
+            gap.push(c)
+        } else {
+            flush(mut out, run, gap)
+            run = Vec.new()
+            gap = Vec.new()
+            out.push_char(if u == 40u32 { ')' } else if u == 41u32 { '(' } else { c })
+        }
+    }
+    flush(mut out, run, gap)
+    out
+}
+
+fn flush(mut out: str, run: Vec<std.text.Char>, gap: Vec<std.text.Char>) {
+    let i = run.len()
+    while i > 0 {
+        i -= 1
+        out.push_char(run[i])
+    }
+    for g in gap { out.push_char(g) }
+}
+
+/// True when the line's first letter is Arabic, so it is shaped right to left.
+pub fn starts_arabic(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 0x0620u32 && u <= 0x06ffu32 { return true }
+        if (u >= 65u32 && u <= 90u32) || (u >= 97u32 && u <= 122u32) { return false }
+    }
+    false
+}
+
+pub fn State.t(s: State, english: str) -> str {
+    let text = plain(s.tr.t(english))
+    if is_rtl(s.settings.language) && starts_arabic(text) { rtl_fix(text) } else { text }
+}
+
+/// Left-to-right text appended to a translated label.
+pub fn State.ltr(s: State, text: str) -> str {
+    if is_rtl(s.settings.language) { rtl_fix(text) } else { text.clone() }
+}
+
+pub fn State.tv(s: State, english: str, key: str, value: str) -> str {
+    s.t(english).replace("{$key}", value)
+}

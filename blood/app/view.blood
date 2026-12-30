@@ -1,40 +1,47 @@
-/// The window: side rail, steps panel, viewport. Colours are the "Upscayl" theme
-/// (Tailwind zinc, renderer/styles/upscayl-theme.css).
+/// The window: side rail, steps panel, viewport. Layout follows renderer/;
+/// colours come from the chosen theme (theme.blood).
 namespace upscayl
 
-const Z900: u32 = 0x18181bu32
-const Z800: u32 = 0x27272au32
-const Z700: u32 = 0x3f3f46u32
-const Z600: u32 = 0x52525bu32
-const Z500: u32 = 0x71717bu32
-const Z400: u32 = 0x9f9fa9u32
-const Z50: u32 = 0xfafafau32
-const WHITE: u32 = 0xffffffu32
-const AMBER: u32 = 0xfbbf24u32
-
 const RAIL_W: f32 = 62.0
+const RAIL_WIDE: f32 = 170.0
 const SIDE_W: f32 = 320.0
 
-fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
-
-fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: ui.Font { size_pt: size, face } })
+/// What every widget needs: colours and the language's face slots.
+@derive(Copy) pub struct Look {
+    p: Palette,
+    base: u8 = 0,
 }
 
-fn centered(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: ui.Font { size_pt: size, face, align: ui.TextAlign.Center } })
+pub fn look(s: State) -> Look { Look { p: palette(s.settings.theme), base: face_base(s.settings.language) } }
+
+pub fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+pub fn font(l: Look, size: f32, weight: u8, align: ui.TextAlign) -> ui.Font {
+    ui.Font { size_pt: size, face: l.base + weight, align }
 }
 
-fn card(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(rgb(WHITE, 0.04)), border: .Some(rgb(WHITE, 0.07)), border_w: 1.0, radius })
+pub fn ink(mut v: ui.View<Msg>, l: Look, size: f32, weight: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: font(l, size, weight, ui.TextAlign.Left) })
 }
 
-fn chip(mut v: ui.View<Msg>, on: bool, radius: f32, size: f32) -> ui.StyleId {
-    let bg = if on { rgb(Z600, 1.0) } else { rgb(WHITE, 0.04) }
+pub fn centered(mut v: ui.View<Msg>, l: Look, size: f32, weight: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color, 1.0)), font: font(l, size, weight, ui.TextAlign.Center) })
+}
+
+pub fn card(mut v: ui.View<Msg>, l: Look, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.04)), border: .Some(rgb(l.p.fg, 0.08)), border_w: 1.0, radius })
+}
+
+pub fn hot(mut v: ui.View<Msg>, l: Look, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.04)), hover_bg: .Some(rgb(l.p.accent, 1.0)), border: .Some(rgb(l.p.fg, 0.08)), border_w: 1.0, radius })
+}
+
+pub fn chip(mut v: ui.View<Msg>, l: Look, on: bool, radius: f32, size: f32) -> ui.StyleId {
+    let bg = if on { rgb(l.p.primary, 1.0) } else { rgb(l.p.fg, 0.05) }
     v.style(ui.Style {
-        bg: .Some(bg), hover_bg: .Some(rgb(Z600, 0.8)), radius,
-        color: .Some(rgb(if on { Z50 } else { Z400 }, 1.0)),
-        font: ui.Font { size_pt: size, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center },
+        bg: .Some(bg), hover_bg: .Some(rgb(if on { l.p.primary } else { l.p.accent }, 1.0)), radius,
+        color: .Some(rgb(if on { l.p.primary_fg } else { l.p.fg }, 1.0)),
+        font: font(l, size, ui.FACE_MEDIUM, ui.TextAlign.Center),
     })
 }
 
@@ -54,70 +61,86 @@ pub fn tail(text: str, max: u64) -> str {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = look(s)
     let vw = v.width()
     let vh = v.height()
-    let root = v.style(ui.Style { bg: .Some(rgb(Z900, 1.0)) })
-    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0), style: root }) { mut v =>
-        rail(mut v)
-        sidebar(s, mut v)
-        viewport(s, mut v, vw - 8.0 - RAIL_W - 8.0 - SIDE_W - 8.0 - 8.0, vh - 16.0)
+    let dir = if is_rtl(s.settings.language) { ui.Direction.RightToLeft } else { ui.Direction.LeftToRight }
+    let root = v.style(ui.Style { bg: .Some(rgb(l.p.bg, 1.0)), direction: dir })
+    let rail_w = if s.settings.sidenavExpanded { RAIL_WIDE } else { RAIL_W }
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            rail(s, mut v, l, rail_w)
+            sidebar(s, mut v, l)
+            viewport(s, mut v, l, vw - rail_w - SIDE_W - 32.0, vh - 16.0)
+        }
+        if s.models_open { model_dialog(s, mut v, l, vw, vh) }
+        if s.settings_open { settings_dialog(s, mut v, l, vw, vh) }
+        if !s.toast.is_empty() { toast(s, mut v, l) }
     }
 }
 
-fn rail(mut v: ui.View<Msg>) {
-    let panel = v.style(ui.Style { bg: .Some(rgb(Z800, 0.8)), border: .Some(rgb(WHITE, 0.09)), border_w: 1.0, radius: 27.0 })
-    let on = chip(mut v, true, 20.0, 18.0)
-    let off = chip(mut v, false, 20.0, 18.0)
-    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, gap: 8.0, pad: ui.Insets.all(7.0), style: panel, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+fn rail(s: State, mut v: ui.View<Msg>, l: Look, width: f32) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(l.p.card, 1.0)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 27.0 })
+    let wide = s.settings.sidenavExpanded
+    let face = Look { base: if wide { l.base } else { 0u8 }, ..l }
+    let on = chip(mut v, face, true, 20.0, 14.0)
+    let off = chip(mut v, face, false, 20.0, 14.0)
+    v.col("rail", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, pad: ui.Insets.all(7.0), style: panel, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.col("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            v.button_box("home", "⌂", .Fill, .Fixed { pt: 46.0 }, on, .Dismiss)
-            v.button_box("bg", "BG", .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
-            v.button_box("history", "Log", .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
+            v.button_box("home", rail_label(s, wide, "Home", "⌂"), .Fill, .Fixed { pt: 46.0 }, on, .Dismiss)
+            v.button_box("bg", rail_label(s, wide, "Remove background", "BG"), .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
+            v.button_box("history", rail_label(s, wide, "History", "Log"), .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
         }
-        v.button_box("settings", "Set", .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
+        v.button_box("settings", rail_label(s, wide, "Settings", "Set"), .Fill, .Fixed { pt: 46.0 }, off, .ToggleSettings)
     }
+}
+
+fn rail_label(s: State, wide: bool, name: str, short: str) -> str {
+    if wide { s.t(name) } else { short.clone() }
 }
 
 /// A filled box with centred text (a text node paints no background itself).
-fn badge(mut v: ui.View<Msg>, key: str, text: str, w: f32, h: f32, fill: ui.StyleId, label: ui.StyleId) {
+pub fn badge(mut v: ui.View<Msg>, key: str, text: str, w: f32, h: f32, fill: ui.StyleId, label: ui.StyleId) {
     v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: fill, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
         v.text_box("t", text, .Fill, .Hug, label)
     }
 }
 
-fn heading(mut v: ui.View<Msg>, key: str, step: str, title: str) {
-    let pill = v.style(ui.Style { bg: .Some(rgb(WHITE, 0.1)), radius: 8.0 })
-    let inpill = centered(mut v, 15.0, ui.FACE_MEDIUM, Z50)
-    let text = ink(mut v, 16.0, ui.FACE_MEDIUM, Z50)
+fn heading(mut v: ui.View<Msg>, l: Look, key: str, step: str, title: str) {
+    let pill = v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.1)), radius: 8.0 })
+    let inpill = centered(mut v, l, 13.0, ui.FACE_MEDIUM, l.p.fg)
+    let text = ink(mut v, l, 16.0, ui.FACE_MEDIUM, l.p.fg)
     v.row(key, ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }) { mut v =>
-        badge(mut v, "pill", step, 60.0, 22.0, pill, inpill)
+        v.col("pill", ui.Box { w: .Fixed { pt: if l.base == 24u8 { 120.0 } else { 74.0 } }, h: .Fixed { pt: 24.0 }, style: pill, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            v.text_box("t", step, .Fill, .Hug, inpill)
+        }
         v.text("title", title, text)
     }
 }
 
-fn sidebar(s: State, mut v: ui.View<Msg>) {
-    let panel = v.style(ui.Style { bg: .Some(rgb(Z800, 0.9)), border: .Some(rgb(WHITE, 0.09)), border_w: 1.0, radius: 32.0, clip_children: true })
-    let title = ink(mut v, 18.0, ui.FACE_MEDIUM, Z50)
-    let version = ink(mut v, 12.0, ui.FACE_REGULAR, Z400)
+fn sidebar(s: State, mut v: ui.View<Msg>, l: Look) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(l.p.card, 1.0)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 32.0, clip_children: true })
+    let title = ink(mut v, l, 18.0, ui.FACE_MEDIUM, l.p.fg)
+    let version = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
     v.col("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0), style: panel }) { mut v =>
         v.row("header", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
             v.text("name", "Upscayl", title)
             v.text("ver", "Blood v0.1", version)
         }
         v.scroll("steps", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-            step_image(s, mut v)
-            step_model(s, mut v)
+            step_image(s, mut v, l)
+            step_model(s, mut v, l)
         }
-        step_output(s, mut v)
-        action(s, mut v)
+        step_output(s, mut v, l)
+        action(s, mut v, l)
     }
 }
 
-fn step_image(s: State, mut v: ui.View<Msg>) {
-    heading(mut v, "h1", "Step 1", "Select Image")
-    let box = card(mut v, 16.0)
-    let name = ink(mut v, 12.0, ui.FACE_MEDIUM, Z50)
-    let meta = ink(mut v, 12.0, ui.FACE_REGULAR, Z400)
+fn step_image(s: State, mut v: ui.View<Msg>, l: Look) {
+    heading(mut v, l, "h1", s.t("Step 1"), s.t("Select Image"))
+    let box = card(mut v, l, 16.0)
+    let name = ink(mut v, l, 12.0, ui.FACE_MEDIUM, l.p.fg)
+    let meta = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
     if s.image is .Some(p) {
         v.row("picked", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(8.0), style: box, align: ui.Align.Center }) { mut v =>
             if !p.id.is_none() {
@@ -133,108 +156,126 @@ fn step_image(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
-    let drop = v.style(ui.Style { bg: .Some(rgb(WHITE, 0.04)), hover_bg: .Some(rgb(Z700, 0.8)), border: .Some(rgb(WHITE, 0.18)), border_w: 1.0, radius: 24.0 })
-    let big = centered(mut v, 14.0, ui.FACE_SEMIBOLD, Z50)
-    let small = centered(mut v, 12.0, ui.FACE_REGULAR, Z400)
-    let collapsed = s.image.is_some()
-    v.col("drop", ui.Box { w: .Fill, h: .Fixed { pt: if collapsed { 44.0 } else { 168.0 } }, gap: 8.0, style: drop, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
-        v.on_click(.ToggleSourceMenu)
-        v.text_box("t", "Drag & drop an image", .Fill, .Hug, big)
+    if s.batch is .Some(b) {
+        v.col("folder", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: box }) { mut v =>
+            v.text("name", tail(core.paths.file_name(b.folder), 30), name)
+            v.text("n", "${b.files.len()} images", meta)
+        }
+    }
+    let drop = v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.04)), hover_bg: .Some(rgb(l.p.accent, 1.0)), border: .Some(rgb(l.p.fg, 0.2)), border_w: 1.0, radius: 24.0 })
+    let big = centered(mut v, l, 14.0, ui.FACE_SEMIBOLD, l.p.fg)
+    let small = centered(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let collapsed = s.image.is_some() || s.batch.is_some()
+    v.col("drop", ui.Box { w: .Fill, h: .Fixed { pt: if collapsed { 44.0 } else { 120.0 } }, gap: 8.0, style: drop, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+        v.on_click(.PickImage)
+        v.text_box("t", s.t("Drag & drop an image or folder"), .Fill, .Hug, big)
         if !collapsed {
-            v.text_box("s", "or click to browse", .Fill, .Hug, small)
+            v.text_box("s", s.t("or click to browse"), .Fill, .Hug, small)
             v.text_box("f", "PNG · JPG · WEBP", .Fill, .Hug, small)
         }
     }
+    let pick = chip(mut v, l, false, 12.0, 12.0)
+    v.row("menu", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        v.button_box("file", s.t("Upload Image"), .Fill, .Fixed { pt: 32.0 }, pick, .PickImage)
+        v.button_box("dir", s.t("Choose Folder"), .Fill, .Fixed { pt: 32.0 }, pick, .PickBatch)
+    }
 }
 
-fn step_model(s: State, mut v: ui.View<Msg>) {
-    heading(mut v, "h2", "Step 2", "Select AI Model")
-    let box = card(mut v, 16.0)
-    let hot = v.style(ui.Style { bg: .Some(rgb(WHITE, 0.04)), hover_bg: .Some(rgb(Z700, 0.8)), border: .Some(rgb(WHITE, 0.07)), border_w: 1.0, radius: 16.0 })
-    let label = ink(mut v, 14.0, ui.FACE_MEDIUM, Z50)
-    let hint = ink(mut v, 12.0, ui.FACE_REGULAR, Z400)
-    v.col("model", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets.all(12.0), style: hot }) { mut v =>
+fn step_model(s: State, mut v: ui.View<Msg>, l: Look) {
+    heading(mut v, l, "h2", s.t("Step 2"), s.t("Select AI Model"))
+    let box = card(mut v, l, 16.0)
+    let press = hot(mut v, l, 16.0)
+    let label = ink(mut v, l, 14.0, ui.FACE_MEDIUM, l.p.fg)
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let id = s.settings.selectedModelId
+    v.row("model", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(8.0), style: press, align: ui.Align.Center }) { mut v =>
         v.on_click(.ToggleModels)
-        v.text("n", "${model_name(s.settings.selectedModelId)}  ${if s.models_open { "‹" } else { "›" }}", label)
-        v.text("d", "Change AI model", hint)
-    }
-    if s.models_open {
-        v.col("models", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(6.0), style: box }) { mut v =>
-            let all = models()
-            for i in 0..all.len() {
-                let on = all[i].id == s.settings.selectedModelId
-                let st = chip(mut v, on, 10.0, 12.0)
-                v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
-                    v.button_box("m", all[i].name, .Fill, .Fixed { pt: 30.0 }, st, .Model(i))
-                }
-            }
+        thumbnail(s, mut v, l, id, 56.0)
+        v.col("text", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text_box("n", s.t(model_name(id)), .Fill, .Hug, label)
+            v.text_box("d", s.t(model_description(id)), .Fill, .Hug, hint)
         }
     }
     v.col("scale", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: box }) { mut v =>
-        v.text("l", "Image Scale (${s.settings.scale}X)", label)
-        v.row("opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            for i in 0..5u64 {
-                let st = chip(mut v, SCALES[i] == s.settings.scale, 9.0, 12.0)
-                v.col_ix(i, ui.Box { w: .Fixed { pt: 45.0 } }) { mut v =>
-                    v.button_box("s", "${SCALES[i]}x", .Fill, .Fixed { pt: 28.0 }, st, .Scale(i))
-                }
-            }
-        }
+        v.text("l", "${s.t("Image Scale")} ${s.ltr("(${s.settings.scale}X)")}", label)
+        scale_chips(s, mut v, l, 46.0)
     }
-    let warn = ink(mut v, 12.0, ui.FACE_REGULAR, AMBER)
-    v.col("double", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: box }) { mut v =>
-        v.row("r", ui.Box { w: .Fill, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.text("l", "Double Upscayl", label)
-            let st = chip(mut v, s.settings.doubleUpscayl, 12.0, 12.0)
-            v.button_box("sw", if s.settings.doubleUpscayl { "On" } else { "Off" }, .Fixed { pt: 46.0 }, .Fixed { pt: 24.0 }, st, .ToggleDouble)
+    let warn = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.destructive)
+    if s.batch.is_none() {
+        v.col("double", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: box }) { mut v =>
+            v.row("r", ui.Box { w: .Fill, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("l", s.t("Double Upscayl"), label)
+                switch(mut v, l, "sw", s.settings.doubleUpscayl, .ToggleDouble)
+            }
+            v.text_box("d", s.t("Runs upscayl twice on your image."), .Fill, .Hug, hint)
+            if s.settings.doubleUpscayl { v.text_box("w", s.t("Slow and may degrade performance above 4x."), .Fill, .Hug, warn) }
         }
-        v.text("d", "Runs upscayl twice on your image.", hint)
-        if s.settings.doubleUpscayl { v.text("w", "Slow and may degrade performance above 4x.", warn) }
     }
     v.col("format", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: box }) { mut v =>
-        v.text("l", "Save image as", label)
-        v.row("opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            for i in 0..3u64 {
-                let st = chip(mut v, FORMATS[i] == s.settings.saveImageAs, 9.0, 12.0)
-                v.col_ix(i, ui.Box { w: .Fixed { pt: 78.0 } }) { mut v =>
-                    v.button_box("f", std.text.ascii_upper_str(FORMATS[i]), .Fill, .Fixed { pt: 28.0 }, st, .Format(i))
-                }
+        v.text("l", s.t("SAVE IMAGE AS"), label)
+        format_chips(s, mut v, l, 78.0)
+    }
+}
+
+pub fn scale_chips(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
+    let custom = s.settings.useCustomWidth
+    v.row("opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..5u64 {
+            let st = chip(mut v, l, !custom && SCALES[i] == s.settings.scale, 9.0, 12.0)
+            v.col_ix(i, ui.Box { w: .Fixed { pt: w } }) { mut v =>
+                v.button_box("s", "${SCALES[i]}x", .Fill, .Fixed { pt: 28.0 }, st, .Scale(i))
             }
         }
     }
 }
 
-fn step_output(s: State, mut v: ui.View<Msg>) {
-    heading(mut v, "h3", "Step 3", "Set Output Folder")
-    let hot = v.style(ui.Style { bg: .Some(rgb(WHITE, 0.04)), hover_bg: .Some(rgb(Z700, 0.8)), border: .Some(rgb(WHITE, 0.07)), border_w: 1.0, radius: 16.0 })
-    let label = ink(mut v, 14.0, ui.FACE_SEMIBOLD, Z50)
-    let hint = ink(mut v, 12.0, ui.FACE_REGULAR, Z400)
-    v.col("out", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: hot }) { mut v =>
+pub fn format_chips(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
+    v.row("opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..3u64 {
+            let st = chip(mut v, l, FORMATS[i] == s.settings.saveImageAs, 9.0, 12.0)
+            v.col_ix(i, ui.Box { w: .Fixed { pt: w } }) { mut v =>
+                v.button_box("f", std.text.ascii_upper_str(FORMATS[i]), .Fill, .Fixed { pt: 28.0 }, st, .Format(i))
+            }
+        }
+    }
+}
+
+pub fn switch(mut v: ui.View<Msg>, l: Look, key: str, on: bool, move msg: Msg) {
+    let st = chip(mut v, l, on, 12.0, 12.0)
+    v.button_box(key, if on { "On" } else { "Off" }, .Fixed { pt: 46.0 }, .Fixed { pt: 24.0 }, st, move msg)
+}
+
+fn step_output(s: State, mut v: ui.View<Msg>, l: Look) {
+    heading(mut v, l, "h3", s.t("Step 3"), s.t("Set Output Folder"))
+    let press = hot(mut v, l, 16.0)
+    let label = ink(mut v, l, 14.0, ui.FACE_SEMIBOLD, l.p.fg)
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    v.col("out", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: press }) { mut v =>
         v.on_click(.PickOutput)
         if s.output_dir.is_empty() {
-            v.text("n", "Choose Folder  ›", label)
-            v.text("p", "Defaults to Image's path", hint)
+            v.text("n", s.t("Not Selected"), label)
+            v.text("p", s.t("Defaults to Image's path"), hint)
         } else {
-            v.text("n", "${tail(core.paths.file_name(s.output_dir), 26)}  ›", label)
+            v.text("n", tail(core.paths.file_name(s.output_dir), 26), label)
             v.text("p", tail(core.paths.directory(s.output_dir), 36), hint)
         }
     }
 }
 
-fn action(s: State, mut v: ui.View<Msg>) {
-    let hint = centered(mut v, 12.0, ui.FACE_REGULAR, Z400)
+fn action(s: State, mut v: ui.View<Msg>, l: Look) {
+    let hint = centered(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
     if s.image is .Some(p) {
         if p.w > 0 {
             let (w, h) = output_size(p.w, p.h, s.settings.scale, s.settings.doubleUpscayl)
-            v.text_box("res", "Output: $w × $h px", .Fill, .Hug, hint)
+            v.text_box("res", "${s.t("Output")}: $w × $h px", .Fill, .Hug, hint)
         }
     }
     let st = v.style(ui.Style {
-        bg: .Some(rgb(Z600, 1.0)), hover_bg: .Some(rgb(Z500, 1.0)), radius: 16.0,
-        border: .Some(rgb(WHITE, 0.18)), border_w: 1.0,
+        bg: .Some(rgb(l.p.primary, 1.0)), hover_bg: .Some(rgb(l.p.primary, 0.85)), radius: 16.0,
+        border: .Some(rgb(l.p.fg, 0.18)), border_w: 1.0,
     })
-    let label = if !s.running { "Upscayl" } else if s.stopping { "Stopping..." } else { "STOP" }
-    let text = centered(mut v, 15.0, ui.FACE_SEMIBOLD, Z50)
+    let label = if !s.running { s.t("Upscayl 🚀") } else if s.stopping { "Stopping..." } else { s.t("STOP") }
+    let text = centered(mut v, l, 15.0, ui.FACE_SEMIBOLD, l.p.primary_fg)
     v.col("go", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, style: st, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
         v.on_click(.Action)
         v.text_box("t", label, .Fill, .Hug, text)
@@ -250,14 +291,16 @@ pub fn contain(w: u64, h: u64, bw: f32, bh: f32) -> (f32, f32) {
     (a * k, b * k)
 }
 
-fn viewport(s: State, mut v: ui.View<Msg>, pw: f32, ph: f32) {
-    let empty = v.style(ui.Style { bg: .Some(rgb(Z800, 0.9)), border: .Some(rgb(WHITE, 0.15)), border_w: 1.0, radius: 32.0 })
-    let full = v.style(ui.Style { bg: .Some(rgb(Z800, 0.8)), border: .Some(rgb(WHITE, 0.09)), border_w: 1.0, radius: 32.0, clip_children: true })
-    let title = centered(mut v, 20.0, ui.FACE_SEMIBOLD, Z50)
-    let sub = centered(mut v, 14.0, ui.FACE_REGULAR, Z400)
+fn viewport(s: State, mut v: ui.View<Msg>, l: Look, pw: f32, ph: f32) {
+    let empty = v.style(ui.Style { bg: .Some(rgb(l.p.card, 1.0)), border: .Some(rgb(l.p.fg, 0.15)), border_w: 1.0, radius: 32.0 })
+    let full = v.style(ui.Style { bg: .Some(rgb(l.p.card, 1.0)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 32.0, clip_children: true })
+    let title = centered(mut v, l, 20.0, ui.FACE_SEMIBOLD, l.p.fg)
+    let sub = centered(mut v, l, 14.0, ui.FACE_REGULAR, l.p.muted_fg)
     let box = ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: ui.Align.Center, justify: ui.Justify.Center }
     v.stack("view", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        if s.image is .Some(p) {
+        if s.batch.is_some() {
+            v.col("batch", ui.Box { style: full, pad: ui.Insets.all(12.0), ..box }) { mut v => batch_view(s, mut v, l, pw - 24.0, ph - 24.0) }
+        } else if s.image is .Some(p) {
             v.col("content", ui.Box { style: full, ..box }) { mut v =>
                 let (w, h) = contain(p.w, p.h, pw - 32.0, ph - 90.0)
                 if p.id.is_none() || w <= 0.0 {
@@ -270,36 +313,36 @@ fn viewport(s: State, mut v: ui.View<Msg>, pw: f32, ph: f32) {
                     if result.is_none() {
                         v.image("before", ui.Size { w, h }, p.id)
                     } else {
-                        compare(s, mut v, p.id, result, w, h)
+                        compare(mut v, l, p.id, result, w, h, s.split, s.t("Original"), s.t("Upscayled"), |r| Msg.Split(r))
                     }
-                    bar(s, mut v)
+                    bar(s, mut v, l)
                 }
             }
         } else {
             v.col("empty", ui.Box { style: empty, ..box }) { mut v =>
                 v.on_click(.PickImage)
-                v.text_box("t", "No image loaded", .Fill, .Hug, title)
-                v.text_box("a", "Upload or drag & drop an image to get started", .Fill, .Hug, sub)
-                v.text_box("b", "Supports: PNG, JPG, JPEG, WEBP", .Fill, .Hug, sub)
+                v.text_box("t", s.t("No image loaded"), .Fill, .Hug, title)
+                v.text_box("a", s.t("Upload or drag & drop an image to get started"), .Fill, .Hug, sub)
+                v.text_box("b", s.t("Supports: PNG, JPG, JPEG, WEBP"), .Fill, .Hug, sub)
             }
         }
-        if s.running { progress(s, mut v) }
-        if !s.toast.is_empty() { toast(s, mut v, pw) }
+        if s.running { progress(s, mut v, l) }
     }
 }
 
-/// Original on the left of the split, result on the right.
-fn compare(s: State, mut v: ui.View<Msg>, before: ui.ImageId, after: ui.ImageId, w: f32, h: f32) {
+/// Original on the left of the split, result on the right. Never mirrored.
+pub fn compare(mut v: ui.View<Msg>, l: Look, before: ui.ImageId, after: ui.ImageId, w: f32, h: f32, split: f32, left: str, right: str, send: fn(f32) -> Msg) {
+    let ltr = v.style(ui.Style { direction: ui.Direction.LeftToRight })
     let clip = v.style(ui.Style { clip_children: true })
     let line = v.style(ui.Style { bg: .Some(rgb(0xd4d4d8u32, 0.8)) })
-    let knob = v.style(ui.Style { bg: .Some(rgb(0x000000u32, 0.55)), border: .Some(rgb(WHITE, 0.5)), border_w: 1.0, radius: 22.0 })
-    let arrows = centered(mut v, 17.0, ui.FACE_SEMIBOLD, WHITE)
-    let tag = v.style(ui.Style { bg: .Some(rgb(Z800, 0.85)), radius: 10.0 })
-    let tagged = centered(mut v, 12.0, ui.FACE_SEMIBOLD, Z50)
-    let x = w * s.split
-    v.stack("compare", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+    let knob = v.style(ui.Style { bg: .Some(rgb(0x000000u32, 0.55)), border: .Some(rgb(0xffffffu32, 0.5)), border_w: 1.0, radius: 22.0 })
+    let arrows = centered(mut v, l, 17.0, ui.FACE_SEMIBOLD, 0xffffffu32)
+    let tag = v.style(ui.Style { bg: .Some(rgb(0x18181bu32, 0.8)), radius: 10.0 })
+    let tagged = centered(mut v, l, 12.0, ui.FACE_SEMIBOLD, 0xfafafau32)
+    let x = w * split
+    v.stack("compare", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ltr }) { mut v =>
         // First inside the stack, so the whole image drags.
-        v.on_drag(|ev| Option<Msg>.Some(Msg.Split(ev.ratio_x())))
+        v.on_drag(|ev| Option<Msg>.Some(send(ev.ratio_x())))
         v.image("after", ui.Size { w, h }, after)
         v.col("left", ui.Box { w: .Fixed { pt: x }, h: .Fixed { pt: h }, style: clip }) { mut v =>
             v.image("before", ui.Size { w, h }, before)
@@ -315,25 +358,25 @@ fn compare(s: State, mut v: ui.View<Msg>, before: ui.ImageId, after: ui.ImageId,
             }
         }
         v.row("tags", ui.Box { w: .Fixed { pt: w }, justify: ui.Justify.SpaceBetween, pad: ui.Insets.all(10.0) }) { mut v =>
-            badge(mut v, "o", "Original", 80.0, 30.0, tag, tagged)
-            badge(mut v, "u", "Upscayled", 90.0, 30.0, tag, tagged)
+            badge(mut v, "o", left, 90.0, 30.0, tag, tagged)
+            badge(mut v, "u", right, 100.0, 30.0, tag, tagged)
         }
     }
 }
 
-fn bar(s: State, mut v: ui.View<Msg>) {
-    let st = chip(mut v, false, 10.0, 12.0)
+fn bar(s: State, mut v: ui.View<Msg>, l: Look) {
+    let st = chip(mut v, l, false, 10.0, 12.0)
     if !s.running {
         v.row("toolbar", ui.Box { gap: 8.0, w: .Hug }) { mut v =>
-            v.button_box("reset", "Reset Image", .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, st, .Reset)
+            v.button_box("reset", s.t("Reset Image"), .Fixed { pt: 140.0 }, .Fixed { pt: 30.0 }, st, .Reset)
         }
     }
 }
 
-fn progress(s: State, mut v: ui.View<Msg>) {
+fn progress(s: State, mut v: ui.View<Msg>, l: Look) {
     let shade = v.style(ui.Style { bg: .Some(rgb(0x000000u32, 0.65)), radius: 32.0 })
-    let big = centered(mut v, 88.0, ui.FACE_BOLD, Z50)
-    let note = centered(mut v, 15.0, ui.FACE_BOLD, Z50)
+    let big = centered(mut v, l, 88.0, ui.FACE_BOLD, 0xfafafau32)
+    let note = centered(mut v, l, 15.0, ui.FACE_BOLD, 0xfafafau32)
     v.col("progress", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: shade, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
         let whole = try {
             let i = s.percent.find(".")?
@@ -342,19 +385,21 @@ fn progress(s: State, mut v: ui.View<Msg>) {
             _ => "0",
         }
         v.text_box("pct", "$whole%", .Fill, .Fixed { pt: 110.0 }, big)
-        if !s.status.is_empty() { v.text_box("status", s.status, .Fill, .Hug, note) }
-        if s.settings.doubleUpscayl && s.pass > 0 { v.text_box("pass", "Pass ${s.pass}", .Fill, .Hug, note) }
+        if !s.status.is_empty() { v.text_box("status", s.t(s.status), .Fill, .Hug, note) }
+        if s.settings.doubleUpscayl && s.pass > 0 { v.text_box("pass", s.tv("Pass {pass}", "pass", "${s.pass}"), .Fill, .Hug, note) }
+        if s.batch is .Some(b) {
+            v.text_box("count", "${s.t("Batch Upscayl In Progress:")} ${b.ok}/${b.files.len()}", .Fill, .Hug, note)
+        }
     }
 }
 
-fn toast(s: State, mut v: ui.View<Msg>, pw: f32) {
-    let st = v.style(ui.Style { bg: .Some(rgb(Z800, 1.0)), border: .Some(rgb(WHITE, 0.2)), border_w: 1.0, radius: 14.0 })
-    let text = ink(mut v, 13.0, ui.FACE_MEDIUM, Z50)
-    let w = if pw - 24.0 < 320.0 { pw - 24.0 } else { 320.0 }
-    v.row("toastrow", ui.Box { w: .Fill, justify: ui.Justify.End, pad: ui.Insets.all(12.0) }) { mut v =>
-        v.col("toast", ui.Box { w: .Fixed { pt: w }, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+fn toast(s: State, mut v: ui.View<Msg>, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(rgb(l.p.popover, 1.0)), border: .Some(rgb(l.p.fg, 0.25)), border_w: 1.0, radius: 14.0, overlay: true })
+    let text = ink(mut v, l, 13.0, ui.FACE_MEDIUM, l.p.fg)
+    v.row("toastrow", ui.Box { w: .Fill, justify: ui.Justify.End, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("toast", ui.Box { w: .Fixed { pt: 320.0 }, pad: ui.Insets.all(12.0), style: st }) { mut v =>
             v.on_click(.Dismiss)
-            v.text_box("m", s.toast, .Fill, .Hug, text)
+            v.text_box("m", s.t(s.toast), .Fill, .Hug, text)
         }
     }
 }

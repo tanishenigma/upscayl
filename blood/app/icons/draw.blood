@@ -1,0 +1,54 @@
+/// Primitives used by the generated icon data, and the view helpers the app calls.
+namespace upscayl.icons
+
+priv fn pt(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
+
+priv fn pen(k: f32, ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w * k, ink, caps: ui.CAP_ROUND }
+}
+
+priv fn l(mut c: ui.canvas.Ctx, k: f32, ink: ui.Color, a: f32, w: f32, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.set_alpha(a)
+    c.line(pt(k, x0, y0), pt(k, x1, y1), pen(k, ink, w))
+}
+
+priv fn q(mut c: ui.canvas.Ctx, k: f32, ink: ui.Color, a: f32, w: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) {
+    c.set_alpha(a)
+    c.cubic_bezier(pt(k, x0, y0), pt(k, x1, y1), pt(k, x2, y2), pt(k, x3, y3), pen(k, ink, w))
+}
+
+priv fn t(mut c: ui.canvas.Ctx, k: f32, ink: ui.Color, a: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) {
+    c.set_alpha(a)
+    c.tri_solid(pt(k, x0, y0), pt(k, x1, y1), pt(k, x2, y2), ink, 0u32)
+}
+
+/// Declares `icon` as a `size` x `size` node in the given colour.
+pub fn view<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color) {
+    let k = size / 24.0
+    let box = ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }
+    let s = ui.Size { w: size, h: size }
+    v.stack(key, box) { mut v =>
+        let n = layers(icon)
+        v.canvas("0", s, |mut c, _| { paint(icon, 0, mut c, k, ink) })
+        if n > 1 { v.canvas("1", s, |mut c, _| { paint(icon, 1, mut c, k, ink) }) }
+        if n > 2 { v.canvas("2", s, |mut c, _| { paint(icon, 2, mut c, k, ink) }) }
+        if n > 3 { v.canvas("3", s, |mut c, _| { paint(icon, 3, mut c, k, ink) }) }
+    }
+}
+
+/// A square button holding a centred icon: the replacement for a text-labelled `button_box`.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color, w: ui.Sizing, h: ui.Sizing, style: ui.StyleId, move msg: Msg) {
+    v.col(key, ui.Box { w, h, style, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+        v.on_click(move msg)
+        view(mut v, "i", icon, size, ink)
+    }
+}
+
+/// A `LoaderCircle` that turns by itself.
+pub fn spinner<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    let k = size / 24.0
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| {
+        let st = ui.canvas.StrokeStyle { drift: ui.canvas.Drift.Spin { rad_per_s: 6.2832 }, ..pen(k, ink, 2.0) }
+        c.arc(pt(k, 12.0, 12.0), 9.0 * k, 0.0, 5.0, st)
+    })
+}

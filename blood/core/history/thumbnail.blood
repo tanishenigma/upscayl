@@ -1,0 +1,174 @@
+/// history-thumbnail.ts: fit inside 768 px with EXIF orientation applied, kept
+/// in an LRU keyed by path, mtime and size. Upstream caches WebP bytes for the
+/// browser; here the RGBA pixels are what the window uploads.
+namespace history
+
+pub const THUMB: u32 = 768
+pub const CACHED: u64 = 128
+/// Also bounded in bytes, as raw pixels are far larger than WebP.
+pub const CACHED_BYTES: u64 = 134_217_728
+
+pub struct Thumb {
+    pub pixels: Vec<u8> = Vec.new(),
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    /// Source size after orientation.
+    pub full_w: u64 = 0,
+    pub full_h: u64 = 0,
+}
+
+fn copy(t: Thumb) -> Thumb {
+    Thumb { pixels: t.pixels.clone(), w: t.w, h: t.h, full_w: t.full_w, full_h: t.full_h }
+}
+
+pub struct Cached {
+    key: str,
+    thumb: Thumb,
+}
+
+/// Oldest first.
+pub struct Cache {
+    items: Vec<Cached> = Vec.new(),
+    bytes: u64 = 0,
+}
+
+pub fn Cache.len(c: Cache) -> u64 { c.items.len() }
+
+fn Cache.find(c: Cache, key: str) -> Option<u64> {
+    for i in 0..c.items.len() {
+        if c.items[i].key == key { return .Some(i) }
+    }
+    Option.None
+}
+
+fn u16_at(d: [u8], at: u64, little: bool) -> u64 {
+    let a = d[at].to_u64()
+    let b = d[at + 1].to_u64()
+    if little { a + b * 256 } else { a * 256 + b }
+}
+
+fn u32_at(d: [u8], at: u64, little: bool) -> u64 {
+    let a = u16_at(d, at, little)
+    let b = u16_at(d, at + 2, little)
+    if little { a + b * 65536 } else { a * 65536 + b }
+}
+
+/// EXIF orientation (1..8) of a JPEG; 1 when absent or malformed.
+pub fn orientation(d: [u8]) -> u64 {
+    if d.len() < 4 || d[0] != 0xffu8 || d[1] != 0xd8u8 { return 1 }
+    let at = 2u64
+    while at + 4 <= d.len() && d[at] == 0xffu8 {
+        let marker = d[at + 1]
+        if marker == 0xdau8 { break }
+        let len = u16_at(d, at + 2, false)
+        if len < 2 || at + 2 + len > d.len() { break }
+        // APP1 "Exif\0\0", then a TIFF header.
+        if marker == 0xe1u8 && len >= 16 && d[at + 4] == 69u8 && d[at + 5] == 120u8 && d[at + 6] == 105u8 && d[at + 7] == 102u8 {
+            let tiff = at + 10
+            let end = at + 2 + len
+            let little = d[tiff] == 73u8
+            let ifd = tiff + u32_at(d, tiff + 4, little)
+            if ifd + 2 > end { return 1 }
+            let n = u16_at(d, ifd, little)
+            for i in 0..n {
+                let e = ifd + 2 + i * 12
+                if e + 12 > end { break }
+                if u16_at(d, e, little) == 0x0112 {
+                    let v = u16_at(d, e + 8, little)
+                    return if v >= 1 && v <= 8 { v } else { 1u64 }
+                }
+            }
+            return 1
+        }
+        at = at + 2 + len
+    }
+    1
+}
+
+/// RGBA pixels turned upright for EXIF orientation `o`; returns (pixels, w, h).
+pub fn orient(px: [u8], w: u64, h: u64, o: u64) -> (Vec<u8>, u64, u64) {
+    let nw = if o >= 5 { h } else { w }
+    let nh = if o >= 5 { w } else { h }
+    let out: Vec<u8> = Vec.filled<u8>(px.len(), 0u8)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                8 => (w - 1 - y, x),
+                _ => (x, y),
+            }
+            let from = (sy * w + sx) * 4
+            let to = (y * nw + x) * 4
+            for c in 0..4u64 { out[to + c] = px[from + c] }
+        }
+    }
+    (out, nw, nh)
+}
+
+/// Decodes and shrinks to fit `side`. None when not a readable image.
+pub fn render(data: [u8], side: u32) -> Option<Thumb> {
+    try {
+        let full = image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?
+        let o = orientation(data)
+        let w = full.w.to_u64()
+        let h = full.h.to_u64()
+        let long = std.num.max(w, h)
+        let tw = w
+        let th = h
+        let pixels: Vec<u8> = Vec.new()
+        if long > side.to_u64() {
+            tw = std.num.max(1u64, w * side.to_u64() / long)
+            th = std.num.max(1u64, h * side.to_u64() / long)
+            let small = image.resize_with_cap(full, tw.to_u32(), th.to_u32(), image.MAX_RASTER_PIXELS)?
+            pixels = small.pixels.clone()
+        } else {
+            pixels = full.pixels.clone()
+        }
+        let out = Thumb { w: tw, h: th, full_w: if o >= 5 { h } else { w }, full_h: if o >= 5 { w } else { h } }
+        if o > 1 {
+            let (turned, nw, nh) = orient(pixels.view_of(), tw, th, o)
+            out.pixels = turned
+            out.w = nw
+            out.h = nh
+        } else {
+            out.pixels = pixels
+        }
+        Option<Thumb>.Some(out)
+    } catch {
+        _ => Option<Thumb>.None,
+    }
+}
+
+/// The cached or freshly made thumbnail of `path`. None: missing or unreadable.
+/// Call from one worker so that only one decode runs at a time.
+pub fn thumbnail(mut c: Cache, path: str) -> Option<Thumb> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let key = "$path|${st.modified.ns}|${st.len}"
+        if c.find(key) is .Some(i) {
+            let hit = c.items.remove(i)?
+            let out = copy(hit.thumb)
+            c.items.push(hit)
+            return .Some(out)
+        }
+        let data = std.sys.Fs.read(path)?
+        let made = match render(data.view_of(), THUMB) {
+            .Some(t) => t,
+            .None => return Option.None,
+        }
+        c.bytes += made.pixels.len()
+        c.items.push(Cached { key, thumb: copy(made) })
+        while c.items.len() > 1 && (c.items.len() > CACHED || c.bytes > CACHED_BYTES) {
+            let old = c.items.remove(0)?
+            c.bytes -= old.thumb.pixels.len()
+        }
+        Option<Thumb>.Some(made)
+    } catch {
+        _ => Option<Thumb>.None,
+    }
+}

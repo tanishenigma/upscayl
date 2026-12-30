@@ -9,12 +9,23 @@ pub struct Context {
     turn_off_notifications: bool = false,
     windows: bool = false,
     metadata: core.metadata.Tool,
+    sdcpp: core.sdcpp.Config = core.sdcpp.Config {},
 }
 
 pub fn run(ctx: Context, command: core.protocol.Command, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
     needs { std.sys.Fs, std.sys.Process } {
+    // No keeper from the caller, so the engine does not outlive the job.
+    let keeper = core.sdcpp.Keeper {}
+    run_kept(ctx, command, mut keeper, events, stop)
+    core.sdcpp.Keeper.close(move keeper)
+}
+
+/// `run` for a caller that keeps the Imagine engine loaded: after `keep_model_minutes`
+/// without a job it calls `keeper.stop()`, and on quit `keeper.close()`.
+pub fn run_kept(ctx: Context, command: core.protocol.Command, mut keeper: core.sdcpp.Keeper, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process } {
     match command {
-        .Upscale { request } => single(ctx, request, events, stop),
+        .Upscale { request } => single(ctx, request, mut keeper, events, stop),
         .DoubleUpscale { request } => double(ctx, request, events, stop),
         .BatchUpscale { request } => batch(ctx, request, events, stop),
         .LoadCustomModels { folder } => try {
@@ -90,7 +101,7 @@ fn exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { _ => false }
 }
 
-fn single(ctx: Context, r: core.protocol.Request, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
+fn single(ctx: Context, r: core.protocol.Request, mut keeper: core.sdcpp.Keeper, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>)
     needs { std.sys.Fs, std.sys.Process } {
     let input = std.path.normalize(r.input)
     let out_dir = std.path.normalize(r.output_dir)
@@ -107,12 +118,19 @@ fn single(ctx: Context, r: core.protocol.Request, events: std.sync.Channel<core.
         return
     }
     if core.models.is_sd_cpp(r.model) {
-        emit(events, .Error { message: "Upscayl Imagine (sd.cpp) is not ported yet." })
-        return
+        let job = core.sdcpp.Upscale {
+            input: input.clone(),
+            output: out.clone(),
+            scale: r.scale.clone(),
+            save_as: r.save_as.clone(),
+            compression: r.compression.clone(),
+        }
+        if !core.sdcpp.upscale(ctx.sdcpp, job, mut keeper, events, stop) { return }
+        if r.keep_model_minutes == 0 { keeper.stop() }
+    } else {
+        let o = core.engine.run(ctx.bin, core.args.single(input, out, options(ctx, r)), .Single, events, stop)
+        if o.failed || o.stopped { return }
     }
-    let args = core.args.single(input, out, options(ctx, r))
-    let o = core.engine.run(ctx.bin, args, .Single, events, stop)
-    if o.failed || o.stopped { return }
     if r.copy_metadata { metadata(ctx, events, input, out) }
     emit(events, .Done { output: out.clone() })
     history(events, "upscayl", input, out, r)

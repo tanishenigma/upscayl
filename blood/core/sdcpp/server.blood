@@ -1,0 +1,170 @@
+/// electron/utils/sd-server.ts. HTTP goes through curl, fed on stdin so the key stays off its argv.
+namespace core.sdcpp
+
+pub struct Server {
+    child: std.sys.IoChild,
+    port: u64,
+    key: str,
+    alive: bool = true,
+    /// Tail of the engine's output, for the failure message.
+    last_log: str = "",
+    /// Unfinished output line.
+    pending: str = "",
+    /// Finished tiles since the job started.
+    tiles: u64 = 0,
+}
+
+/// Holds the server between upscales so the model stays in memory.
+pub struct Keeper { server: Option<Server> = Option.None }
+
+/// Ends a keeper (it is linear, so every holder finishes with this).
+pub fn Keeper.close(move k: Keeper) needs { std.sys.Process } {
+    let Keeper { server } = move k
+    match move server {
+        .Some(s) => Server.kill(move s),
+        .None => {},
+    }
+}
+
+/// Kills the server, if any. Call when the keep time runs out and on quit.
+pub fn Keeper.stop(mut k: Keeper) needs { std.sys.Process } {
+    let held: Option<Server> = Option.None
+    std.mem.swap(mut held, mut k.server)
+    match move held {
+        .Some(s) => Server.kill(move s),
+        .None => {},
+    }
+}
+
+/// Keeps `s`, killing any server already held.
+pub fn Keeper.put(mut k: Keeper, move s: Server) needs { std.sys.Process } {
+    let held: Option<Server> = Option.Some(s)
+    std.mem.swap(mut held, mut k.server)
+    match move held {
+        .Some(old) => Server.kill(move old),
+        .None => {},
+    }
+}
+
+pub fn Server.kill(move s: Server) needs { std.sys.Process } {
+    let Server { child, port, key, alive, last_log, pending, tiles } = move s
+    child.abort()
+}
+
+/// Reads engine output for up to `wait_ns`, which also paces the polling loops.
+pub fn Server.drain(mut s: Server, wait_ns: u64, events: std.sync.Channel<core.protocol.Event>) {
+    if !s.alive { return }
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let n = try {
+        s.child.read_stdout_within(mut chunk, wait_ns)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return,
+        _ => 0u64,
+    }
+    if n == 0 {
+        s.alive = false
+        return
+    }
+    let text = try { chunk.to_str()? } catch { _ => "(non-utf8 engine output)\n" }
+    let joined = "${s.pending}$text"
+    let parts = joined.split("\n")
+    s.pending = try { parts.pop()? } catch { _ => "" }
+    for line in parts {
+        if line.trim().is_empty() { continue }
+        s.last_log = line.clone()
+        if line.contains("vae_decode completed") { s.tiles = s.tiles + 1 }
+        core.engine.emit(events, .Log { line: line.clone() })
+    }
+}
+
+/// `body` is a file to POST; without one the request is a GET.
+pub fn Server.request(s: Server, route: str, body: Option<str>) -> str needs { std.sys.Process } fails { SdError } {
+    let config = "url = \"http://127.0.0.1:${s.port}/sdcpp/v1$route\"\nheader = \"Authorization: Bearer ${s.key}\"\nheader = \"Content-Type: application/json\"\nnoproxy = \"*\"\nmax-time = 30\n"
+    if body is .Some(file) { config.push("data-binary = \"@$file\"\n") }
+    try {
+        let cmd = std.sys.command("curl")
+        for a in ["-s", "--fail-with-body", "-K", "-"] { std.sys.arg(mut cmd, a) }
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Pipe
+        opts.stderr = .Null
+        let child = std.sys.spawn_io(cmd, opts)?
+        let out = std.bytes.Bytes.new()
+        try {
+            exchange(mut child, config, mut out)?
+        } catch {
+            e => {
+                child.abort()
+                fail e
+            },
+        }
+        let ok = child.wait()? == (std.sys.Exit.Code { code: 0 })
+        let text = try { out.to_str()? } catch { _ => "" }
+        if !ok { fail SdError { message: text } }
+        text
+    } catch {
+        SdError { message } => fail SdError { message: message.clone() },
+        e => fail SdError { message: "Engine request failed: $e" },
+    }
+}
+
+fn exchange(mut child: std.sys.IoChild, config: str, mut out: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str(config).view_of())?
+    child.close_stdin()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        chunk.clear()
+        let n = child.read_stdout_within(mut chunk, 35_000_000_000)?
+        if n == 0 { break }
+        out.push_bytes(chunk.view_of())
+    }
+}
+
+/// Starts `sd-server` next to `sd-cli` and waits until it answers. `.None` when stopped.
+pub fn start(c: Config, p: Paths, events: std.sync.Channel<core.protocol.Event>, stop: std.sync.Channel<bool>, mut cancel: Cancel) -> Option<Server>
+    needs { std.sys.Fs, std.sys.Process } fails { SdError } {
+    let cli = match find(p.engine, "sd-cli") {
+        .Some(path) => path,
+        .None => fail SdError { message: "The engine is missing." },
+    }
+    let folder = core.paths.directory(cli)
+    let binary = "$folder/sd-server"
+    make_executable(binary)?
+    let failure = ""
+    // The port is a guess, so a taken one gets two more tries.
+    for attempt in 0u64..3u64 {
+        let key = unique_id()?
+        let port = port_from(key)
+        let cmd = std.sys.command(binary)
+        for a in ["--listen-port", "$port", "--api-key", key.clone(), "--model-dir", p.root.clone(), "--output-dir", c.work_root.clone()] {
+            std.sys.arg(mut cmd, a)
+        }
+        cmd.cwd = folder.clone()
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Null
+        opts.stderr = .MergeStdout
+        core.engine.emit(events, .Log { line: "sd.cpp server: $binary" })
+        let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail SdError { message: "The engine did not start. $e" } }
+        let server = Server { child, port, key }
+        while server.alive {
+            if cancel.check(stop) {
+                Server.kill(move server)
+                return .None
+            }
+            server.drain(200_000_000, events)
+            if !server.alive { break }
+            let ready = try { let _ = server.request("/dgl/scripts", .None)?
+                true
+            } catch { _ => false }
+            if ready { return .Some(server) }
+        }
+        failure = server.last_log.clone()
+        Server.kill(move server)
+    }
+    fail SdError { message: "The engine did not start. $failure" }
+}
+
+fn port_from(id: str) -> u64 {
+    let n = 0u64
+    for i in 0u64..id.len() { n = (n * 31 + id.byte(i).to_u64()) % 1_000_003 }
+    20000 + n % 40000
+}

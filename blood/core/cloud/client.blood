@@ -1,0 +1,206 @@
+/// Cloud endpoints and the HTTP transport. Requests go through `curl`, with the
+/// whole request fed on stdin so tokens never show up in a process argv.
+namespace core.cloud
+
+pub struct Error {
+    message: str,
+    /// HTTP status, 0 when the request never got one.
+    status: u64 = 0,
+}
+
+pub fn err(message: str) -> Error { Error { message: message.clone() } }
+
+pub struct Config {
+    project: str,
+    api_key: str,
+    /// Web app that hosts /desktop/connect, /dashboard and /pricing.
+    origin: str,
+    functions: str,
+    identity: str,
+    securetoken: str,
+    firestore: str,
+    /// Tests only: allow plain http to 127.0.0.1 and nothing else.
+    loopback_only: bool = false,
+    poll_ms: u64 = 2500,
+    timeout_ms: u64 = 900_000,
+}
+
+fn hosted(project: str, key: str, origin: str) -> Config {
+    Config {
+        project: project.clone(),
+        api_key: key.clone(),
+        origin: origin.clone(),
+        functions: "https://us-central1-$project.cloudfunctions.net",
+        identity: "https://identitytoolkit.googleapis.com",
+        securetoken: "https://securetoken.googleapis.com",
+        firestore: "https://firestore.googleapis.com",
+    }
+}
+
+/// The public web keys shipped in electron/utils/firebase.ts.
+pub fn production() -> Config {
+    hosted("upscayl-cloud", "AIzaSyCTNDQrIqcDoP5EqI1mR3MKE8MEvPHuk9w", "https://upscayl.org")
+}
+
+pub fn development() -> Config {
+    hosted("upscayl-cloud-dev", "AIzaSyA0q4q4XYmktxDq05GOgm8eM1FTaeMb5eE", "http://localhost:3000")
+}
+
+/// Every service on one local server.
+pub fn fake(base: str) -> Config {
+    Config {
+        project: "fake-project",
+        api_key: "fake-key",
+        origin: base.clone(),
+        functions: "$base/functions",
+        identity: "$base/identity",
+        securetoken: "$base/securetoken",
+        firestore: "$base/firestore",
+        loopback_only: true,
+        poll_ms: 20,
+        timeout_ms: 5_000,
+    }
+}
+
+/// https everywhere; a loopback-only config may talk to 127.0.0.1 and nothing else.
+pub fn allowed(cfg: Config, url: str) -> bool {
+    if cfg.loopback_only { url.starts_with("http://127.0.0.1:") } else { url.starts_with("https://") }
+}
+
+pub struct Part {
+    name: str,
+    value: str,
+    /// Set for the file part: MIME type; `value` is then the path.
+    mime: str = "",
+    filename: str = "",
+}
+
+pub struct Http {
+    method: str = "GET",
+    url: str,
+    token: str = "",
+    content_type: str = "",
+    body: str = "",
+    parts: Vec<Part> = Vec.new(),
+    /// Non-empty: the response body goes to this file.
+    output: str = "",
+}
+
+pub struct Response {
+    status: u64,
+    body: str,
+}
+
+/// A curl config string literal.
+fn quoted(s: str) -> str {
+    let t = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    "\"$t\""
+}
+
+fn config_text(cfg: Config, h: Http) -> str fails { Error } {
+    if !allowed(cfg, h.url) { fail err("Refusing an insecure Cloud address.") }
+    for v in [h.url.clone(), h.token.clone(), h.content_type.clone()] {
+        if v.contains("\n") || v.contains("\r") { fail err("Invalid Cloud request.") }
+    }
+    let proto = if cfg.loopback_only { "=http" } else { "=https" }
+    let secs = (cfg.timeout_ms + 999) / 1000
+    let t = "url = ${quoted(h.url)}\nrequest = ${quoted(h.method)}\nproto = ${quoted(proto)}\n"
+    t.push("max-time = $secs\nsilent\nglobal\n".replace("global\n", "globoff\n"))
+    if cfg.loopback_only { t.push("noproxy = \"*\"\n") }
+    if !h.token.is_empty() { t.push("header = ${quoted("Authorization: Bearer ${h.token}")}\n") }
+    if !h.content_type.is_empty() { t.push("header = ${quoted("Content-Type: ${h.content_type}")}\n") }
+    if !h.body.is_empty() { t.push("data-binary = ${quoted(h.body)}\n") }
+    for p in h.parts {
+        if p.mime.is_empty() {
+            t.push("form-string = ${quoted("${p.name}=${p.value}")}\n")
+        } else {
+            let path = p.value.replace("\\", "\\\\").replace("\"", "\\\"")
+            let name = p.filename.replace("\\", "\\\\").replace("\"", "\\\"")
+            t.push("form = ${quoted("${p.name}=@\"$path\";type=${p.mime};filename=\"$name\"")}\n")
+        }
+    }
+    if !h.output.is_empty() { t.push("output = ${quoted(h.output)}\n") }
+    t.push("write-out = \"\\n%{http_code}\"\n")
+    t
+}
+
+/// Blocking. `stop` aborts the transfer. Redirects are never followed.
+pub fn send(cfg: Config, h: Http, stop: std.sync.Channel<bool>) -> Response needs { std.sys.Process } fails { Error } {
+    let text = config_text(cfg, h)?
+    let out = std.bytes.Bytes.new()
+    try {
+        let cmd = std.sys.command("curl")
+        // -q must come first: it keeps ~/.curlrc out.
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "--config")
+        std.sys.arg(mut cmd, "-")
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stderr = .Null
+        let child = std.sys.spawn_io(cmd, opts)?
+        if !feed(mut child, text) {
+            child.abort()
+            fail err("Could not run curl.")
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        while true {
+            if core.engine.stop_requested(stop) {
+                child.abort()
+                return Response { status: 0, body: "" }
+            }
+            chunk.clear()
+            let n = try {
+                child.read_stdout_within(mut chunk, 100_000_000)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                e => {
+                    child.abort()
+                    fail e
+                },
+            }
+            if n == 0 { break }
+            out.push_bytes(chunk.view_of())
+        }
+        let _ = child.wait()?
+    } catch {
+        std.sys.IoError { .. } => fail err("Could not run curl."),
+        e => fail e,
+    }
+    let all = try { out.to_str()? } catch { _ => fail err("Invalid Cloud response.") }
+    let lines = all.split("\n")
+    let code = lines.pop() catch { _ => "" }
+    let status = std.num.parse_u64(code) catch { _ => 0u64 }
+    if status == 0 { fail err("Could not reach Upscayl Cloud.") }
+    Response { status, body: std.text.join(lines, "\n") }
+}
+
+pub fn parse(text: str) -> std.json.Value fails { Error } {
+    try { std.json.Value.parse(text)? } catch { _ => fail err("Invalid Cloud response.") }
+}
+
+/// The member, or null when absent.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)?.clone() } catch { _ => std.json.Value.Null }
+}
+
+pub fn string(v: std.json.Value, key: str) -> str { at(v, key).as_str() ?? "" }
+
+pub fn json_str(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+pub fn object(keys: [str], values: [str]) -> str {
+    let out = "{"
+    let i = 0u64
+    while i < keys.len() {
+        if i > 0 { out.push(",") }
+        out.push("${json_str(keys[i])}:${json_str(values[i])}")
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+/// Feeds the child's stdin and closes it.
+pub fn feed(mut child: std.sys.IoChild, text: str) -> bool needs { std.sys.Process } {
+    let ok = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { _ => false }
+    child.close_stdin()
+    ok
+}

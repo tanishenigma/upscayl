@@ -1,0 +1,150 @@
+/// Multi-colour artwork: the app logo (renderer/public/icon.png, redrawn) and the
+/// empty-state file with a face (renderer/components/remove-background/index.tsx).
+namespace upscayl.icons
+
+priv fn hex(h: u32, a: f32) -> ui.Color { ui.Color.from_rgb(h, a) }
+
+priv fn ch(a: u32, b: u32, f: f32, s: u32) -> u32 {
+    let x = ((a >> s) & 255u32).to_f32()
+    let y = ((b >> s) & 255u32).to_f32()
+    (x + (y - x) * f).to_u32()
+}
+
+/// Mixes two 0xRRGGBB colours.
+priv fn mix(a: u32, b: u32, f: f32) -> ui.Color {
+    ui.Color.from_rgb((ch(a, b, f, 16u32) << 16u32) | (ch(a, b, f, 8u32) << 8u32) | ch(a, b, f, 0u32), 1.0)
+}
+
+/// x where the rounded square's left edge is at height `y` (512 grid: 50..462, r 100).
+priv fn inset(y: f32) -> f32 {
+    let r: f32 = 100.0
+    let d = if y < 150.0 { 150.0 - y } else if y > 362.0 { y - 362.0 } else { 0.0 }
+    50.0 + r - std.f32.sqrt(std.num.max<f32>(r * r - d * d, 0.0))
+}
+
+/// A horizontal slice of the logo between `x0` and `x1`, clipped to the rounded square.
+priv fn slab(mut c: ui.canvas.Ctx, k: f32, x0: f32, x1: f32, y0: f32, y1: f32, top: ui.Color, bot: ui.Color) {
+    let l0 = std.num.max<f32>(x0, inset(y0))
+    let l1 = std.num.max<f32>(x0, inset(y1))
+    let r0 = std.num.min<f32>(x1, 512.0 - inset(y0))
+    let r1 = std.num.min<f32>(x1, 512.0 - inset(y1))
+    if l0 >= r0 && l1 >= r1 { return }
+    // an edge wholly outside the corner starts where the curve crosses x1
+    let dx = std.num.max<f32>(150.0 - x1, 0.0)
+    let rise = std.f32.sqrt(std.num.max<f32>(10000.0 - dx * dx, 0.0))
+    let y0 = if l0 > r0 { std.num.max<f32>(y0, 150.0 - rise) } else { y0 }
+    let y1 = if l1 > r1 { std.num.min<f32>(y1, 362.0 + rise) } else { y1 }
+    let a = pt(k, std.num.min<f32>(l0, r0), y0)
+    let b = pt(k, r0, y0)
+    let d = pt(k, std.num.min<f32>(l1, r1), y1)
+    let e = pt(k, r1, y1)
+    c.tri(a, b, e, top, top, bot, 0u32)
+    c.tri(a, e, d, top, bot, bot, 0u32)
+}
+
+priv fn body(mut c: ui.canvas.Ctx, k: f32) {
+    // 14 slices, denser where the corners curve
+    let ys: [f32; 15] = [50.0, 56.0, 68.0, 87.0, 117.0, 150.0, 200.0, 256.0, 312.0, 362.0, 395.0, 425.0, 444.0, 456.0, 462.0]
+    for i in 0..14u64 {
+        let y0 = ys[i]
+        let y1 = ys[i + 1]
+        slab(mut c, k, 50.0, 462.0, y0, y1, mix(0x8acdfau32, 0x4a93edu32, (y0 - 50.0) / 412.0), mix(0x8acdfau32, 0x4a93edu32, (y1 - 50.0) / 412.0))
+    }
+}
+
+/// The darker squares of the checkerboard left of the divider (cells of 67).
+priv fn checks(mut c: ui.canvas.Ctx, k: f32) {
+    let ink = hex(0x3d86dcu32, 0.62)
+    for row in 0..7u64 {
+        for col in 0..3u64 {
+            if (row + col) % 2 != 0 { continue }
+            let x0 = 50.0 + col.to_f32() * 67.0
+            let y0 = 50.0 + row.to_f32() * 67.0
+            let y1 = std.num.min<f32>(y0 + 67.0, 462.0)
+            let x1 = std.num.min<f32>(x0 + 67.0, 246.0)
+            let n: u64 = if y0 < 150.0 || y1 > 362.0 { 8 } else { 1 }
+            let step = (y1 - y0) / n.to_f32()
+            for s in 0..n {
+                let a = y0 + step * s.to_f32()
+                slab(mut c, k, x0, x1, a, a + step, ink, ink)
+            }
+        }
+    }
+}
+
+priv fn knob(mut c: ui.canvas.Ctx, k: f32) {
+    slab(mut c, k, 246.0, 267.0, 51.0, 461.0, hex(0xf4f9ffu32, 1.0), hex(0xc4dcf8u32, 1.0))
+    let mid = pt(k, 256.0, 256.0)
+    c.arc(mid, 30.0 * k, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 60.0 * k, ink: hex(0xe6f2feu32, 1.0) })
+}
+
+priv fn arrows(mut c: ui.canvas.Ctx, k: f32) {
+    let blue = hex(0x3d8ae8u32, 1.0)
+    c.tri_solid(pt(k, 213.0, 256.0), pt(k, 243.0, 237.0), pt(k, 243.0, 275.0), blue, 0u32)
+    c.tri_solid(pt(k, 299.0, 256.0), pt(k, 269.0, 275.0), pt(k, 269.0, 237.0), blue, 0u32)
+}
+
+/// The Upscayl logo at `size` x `size` (includes the PNG's own margin).
+pub fn logo<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
+    let k = size / 512.0
+    let s = ui.Size { w: size, h: size }
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.canvas("body", s, |mut c, _| { body(mut c, k) })
+        v.canvas("checks", s, |mut c, _| { checks(mut c, k) })
+        v.canvas("knob", s, |mut c, _| { knob(mut c, k) })
+        v.canvas("arrows", s, |mut c, _| { arrows(mut c, k) })
+    }
+}
+
+priv fn sheet(mut c: ui.canvas.Ctx, k: f32, ink: ui.Color, a: ui.canvas.Pt, b: ui.canvas.Pt) {
+    c.line(a, b, ui.canvas.StrokeStyle { width: 1.5 * k, ink, caps: ui.CAP_ROUND })
+}
+
+priv fn face(mut c: ui.canvas.Ctx, k: f32, ink: ui.Color) {
+    // sheet fill: a fan from the middle over the outline's corners
+    c.set_alpha(0.1)
+    let xs: [f32; 13] = [16.0, 64.0, 96.0, 96.0, 91.3, 80.0, 16.0, 4.7, 0.0, 0.0, 4.7, 16.0, 16.0]
+    let ys: [f32; 13] = [0.0, 0.0, 32.0, 120.0, 131.3, 136.0, 136.0, 131.3, 120.0, 16.0, 4.7, 0.0, 0.0]
+    for i in 0..12u64 { c.tri_solid(pt(k, 48.0, 68.0), pt(k, xs[i], ys[i]), pt(k, xs[i + 1], ys[i + 1]), ink, 0u32) }
+    c.set_alpha(0.3)
+    sheet(mut c, k, ink, pt(k, 16.0, 0.0), pt(k, 64.0, 0.0))
+    sheet(mut c, k, ink, pt(k, 64.0, 0.0), pt(k, 96.0, 32.0))
+    sheet(mut c, k, ink, pt(k, 96.0, 32.0), pt(k, 96.0, 120.0))
+    sheet(mut c, k, ink, pt(k, 80.0, 136.0), pt(k, 16.0, 136.0))
+    sheet(mut c, k, ink, pt(k, 0.0, 120.0), pt(k, 0.0, 16.0))
+    let st = ui.canvas.StrokeStyle { width: 1.5 * k, ink, caps: ui.CAP_ROUND }
+    c.arc(pt(k, 80.0, 120.0), 16.0 * k, 0.0, 1.5708, st)
+    c.arc(pt(k, 16.0, 120.0), 16.0 * k, 1.5708, 3.1416, st)
+    c.arc(pt(k, 16.0, 16.0), 16.0 * k, 3.1416, 4.7124, st)
+    c.cubic_bezier(pt(k, 64.0, 0.0), pt(k, 64.0, 7.0), pt(k, 64.0, 15.0), pt(k, 64.0, 22.0), st)
+    c.arc(pt(k, 74.0, 22.0), 10.0 * k, 1.5708, 3.1416, st)
+    sheet(mut c, k, ink, pt(k, 74.0, 32.0), pt(k, 96.0, 32.0))
+    c.set_alpha(1.0)
+    let dark = hex(0x171717u32, 1.0)
+    for i in 0..2u64 {
+        let x = 32.0 + i.to_f32() * 32.0
+        dot(mut c, k, x, 68.0, 10.0, hex(0xffffffu32, 1.0))
+        c.arc(pt(k, x, 68.0), 10.0 * k, 0.0, 6.2832, st)
+        dot(mut c, k, x, 68.0, 5.5, dark)
+        dot(mut c, k, x + 2.0, 65.5, 1.6, hex(0xffffffu32, 1.0))
+    }
+    // open mouth: a half disc below y 90, with the tongue inside
+    let prev = pt(k, 58.0, 90.0)
+    for i in 1..13u64 {
+        let a = i.to_f32() * 3.1416 / 12.0
+        let at = pt(k, 48.0 + 10.0 * std.f32.cos(a), 90.0 + 10.0 * std.f32.sin(a))
+        c.tri_solid(pt(k, 48.0, 90.0), prev, at, dark, 0u32)
+        prev = at
+    }
+    c.arc(pt(k, 48.0, 97.5), 2.0 * k, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 4.0 * k, ink: hex(0xf472b6u32, 1.0) })
+}
+
+priv fn dot(mut c: ui.canvas.Ctx, k: f32, x: f32, y: f32, r: f32, ink: ui.Color) {
+    c.arc(pt(k, x, y), r * 0.5 * k, 0.0, 6.2832, ui.canvas.StrokeStyle { width: r * k, ink })
+}
+
+/// The drop target's file with a face, `w` points wide (96 x 136 artwork).
+pub fn drop_face<Msg>(mut v: ui.View<Msg>, key: str, w: f32, ink: ui.Color) {
+    let k = w / 96.0
+    v.canvas(key, ui.Size { w, h: 136.0 * k }, |mut c, _| { face(mut c, k, ink) })
+}

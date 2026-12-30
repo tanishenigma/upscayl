@@ -1,0 +1,298 @@
+/// The settings dialog (sidebar/settings-tab/): six categories.
+namespace upscayl
+
+pub fn settings_dialog(s: State, mut v: ui.View<Msg>, l: Look, vw: f32, vh: f32) {
+    let w = std.num.min(vw - 40.0, 780.0)
+    let h = std.num.min(vh - 40.0, 620.0)
+    let title = ink(mut v, l, 17.0, ui.FACE_SEMIBOLD, l.p.fg)
+    modal(mut v, l, "settings", w, h, .ToggleSettings) { mut v =>
+        v.row("head", ui.Box { w: .Fill, justify: ui.Justify.SpaceBetween, align: ui.Align.Center }) { mut v =>
+            v.text("t", s.t("Settings"), title)
+            let st = chip(mut v, l, false, 8.0, 14.0)
+            v.button_box("close", "×", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, st, .ToggleSettings)
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+            v.col("nav", ui.Box { w: .Fixed { pt: 170.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+                for i in 0..6u64 {
+                    let st = chip(mut v, l, s.category == i, 9.0, 13.0)
+                    v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
+                        v.button_box("c", s.t(CATEGORIES[i]), .Fill, .Fixed { pt: 34.0 }, st, .Category(i))
+                    }
+                }
+            }
+            v.scroll("section", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                if s.confirm_metadata { confirm(s, mut v, l) }
+                let inner = w - 230.0
+                if s.category == 0 { appearance(s, mut v, l, inner) }
+                if s.category == 1 { ai_models(s, mut v, l, inner) }
+                if s.category == 2 { image_settings(s, mut v, l, inner) }
+                if s.category == 3 { system(s, mut v, l) }
+                if s.category == 4 { logs(s, mut v, l) }
+                if s.category == 5 { help(s, mut v, l) }
+            }
+        }
+    }
+}
+
+/// Locale labels are all caps upstream and lower-cased by CSS; do the same for
+/// ASCII text and leave other scripts alone.
+pub fn titled(text: str) -> str {
+    let out = ""
+    let first = true
+    let lower = false
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 97u32 && u <= 122u32 { lower = true }
+        if u >= 128u32 { return text.clone() }
+    }
+    if lower { return text.clone() }
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 32u32 {
+            first = true
+            out.push_char(c)
+        } else if first {
+            first = false
+            out.push_char(c)
+        } else {
+            out.push_char(if u >= 65u32 && u <= 90u32 { lowered(u) } else { c })
+        }
+    }
+    out
+}
+
+fn lowered(u: u32) -> std.text.Char {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    let at = (u - 65u32).to_u64()
+    let found = ' '
+    let i: u64 = 0
+    for c in alphabet.chars() {
+        if i == at { found = c }
+        i += 1
+    }
+    found
+}
+
+/// Label, optional description, then the control's own row.
+fn setting(mut v: ui.View<Msg>, l: Look, key: str, label: str, description: str, body: |mut ui.View<Msg>| -> ()) {
+    let name = ink(mut v, l, 14.0, ui.FACE_MEDIUM, l.p.fg)
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.text_box("l", titled(label), .Fill, .Hug, name)
+        if !description.is_empty() { v.text_box("d", description, .Fill, .Hug, hint) }
+        body(mut v)
+    }
+}
+
+fn flag(s: State, mut v: ui.View<Msg>, l: Look, key: str, label: str, description: str, on: bool, which: Flag) {
+    setting(mut v, l, key, s.t(label), if description.is_empty() { "" } else { s.t(description) }) { mut v =>
+        switch(mut v, l, "sw", on, .Toggle(which))
+    }
+}
+
+fn input_style(mut v: ui.View<Msg>, l: Look) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.05)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 10.0, color: .Some(rgb(l.p.fg, 1.0)), font: font(l, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left), pad: ui.Insets.all(8.0) })
+}
+
+fn button(mut v: ui.View<Msg>, l: Look, key: str, label: str, w: f32, move msg: Msg) {
+    let st = chip(mut v, l, false, 9.0, 12.0)
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+fn slider(mut v: ui.View<Msg>, l: Look, key: str, value: u64, max: u64, w: f32, send: fn(f32) -> Msg) {
+    let ltr = v.style(ui.Style { direction: ui.Direction.LeftToRight })
+    let track = v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.15)), radius: 4.0 })
+    let fill = v.style(ui.Style { bg: .Some(rgb(l.p.primary, 1.0)), radius: 4.0 })
+    let x = w * value.to_f32() / max.to_f32()
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, style: ltr }) { mut v =>
+        v.on_drag(|ev| Option<Msg>.Some(send(ev.ratio_x())))
+        v.col("t", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Center }) { mut v =>
+            v.rect("track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 8.0 }, style: track })
+        }
+        v.col("f", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Center }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed { pt: x }, h: .Fixed { pt: 8.0 }, style: fill })
+        }
+    }
+}
+
+fn appearance(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
+    setting(mut v, l, "language", s.t("UPSCAYL LANGUAGE"), "") { mut v =>
+        button(mut v, l, "current", language_label(s.settings.language), 200.0, .ToggleLanguages)
+        if s.languages_open { language_list(s, mut v, l) }
+    }
+    flag(s, mut v, l, "expanded", "Expanded Mode", "If enabled, the sidebar and history filters show labels next to their icons.", s.settings.sidenavExpanded, .Expanded)
+    let reduce = match s.settings.reduceAnimations {
+        .Some(x) => x,
+        .None => false,
+    }
+    flag(s, mut v, l, "reduce", "REDUCE ANIMATIONS", "If enabled, icons stay still instead of animating.", reduce, .ReduceAnimations)
+    setting(mut v, l, "theme", s.t("UPSCAYL THEME"), "") { mut v =>
+        let columns: u64 = 3
+        let cell = (w - 16.0) / 3.0
+        for r in 0..4u64 {
+            v.row_ix(r, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for c in 0..columns {
+                    preview_card(s, mut v, l, r * columns + c, cell)
+                }
+            }
+        }
+    }
+}
+
+/// A small mock of the window in the theme's own colours.
+fn preview_card(s: State, mut v: ui.View<Msg>, l: Look, i: u64, w: f32) {
+    let id = THEMES[i]
+    let t = palette(id)
+    let on = s.settings.theme == id
+    let outer = v.style(ui.Style { bg: .Some(rgb(t.bg, 1.0)), border: .Some(rgb(if on { l.p.fg } else { l.p.border }, 1.0)), border_w: if on { 2.0 } else { 1.0 }, radius: 12.0 })
+    let panel = v.style(ui.Style { bg: .Some(rgb(t.card, 1.0)), radius: 5.0 })
+    let primary = v.style(ui.Style { bg: .Some(rgb(t.primary, 1.0)), radius: 4.0 })
+    let text = v.style(ui.Style { color: .Some(rgb(t.fg, 1.0)), font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center } })
+    v.col_ix(i, ui.Box { w: .Fixed { pt: w }, gap: 6.0, pad: ui.Insets.all(7.0), style: outer }) { mut v =>
+        v.on_click(.Theme(id.clone()))
+        v.row("mock", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.rect("side", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 34.0 }, style: panel })
+            v.col("main", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                v.rect("view", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, style: panel })
+                v.rect("go", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 9.0 }, style: primary })
+            }
+        }
+        v.text_box("n", theme_label(id), .Fill, .Hug, text)
+    }
+}
+
+fn language_list(s: State, mut v: ui.View<Msg>, l: Look) {
+    for r in 0..6u64 {
+        v.row_ix(r, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            for c in 0..3u64 {
+                let i = r * 3 + c
+                if i >= 17 { continue }
+                let code = LANGUAGES[i]
+                // Each name is drawn with its own script's face.
+                let own = Look { base: face_base(code), ..l }
+                let st = chip(mut v, own, s.settings.language == code, 9.0, 12.0)
+                v.col_ix(i, ui.Box { w: .Fixed { pt: 170.0 } }) { mut v =>
+                    v.button_box("l", language_label(code), .Fill, .Fixed { pt: 28.0 }, st, .Language(code.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn ai_models(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
+    let st = input_style(mut v, l)
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    setting(mut v, l, "gpu", s.t("GPU ID"), "${s.t("Please read the Upscayl Documentation for more information.")} ${s.t("Enable performance mode on Windows for better results.")}") { mut v =>
+        v.field("in", s.t("GPU ID"), s.settings.gpuId, ui.FieldSpec { w: .Fixed { pt: 220.0 }, style: st }, { move text => Msg.GpuId(text.clone()) })
+    }
+    setting(mut v, l, "tile", s.t("CUSTOM TILE SIZE"), s.t("Use a custom tile size for segmenting the image. This can help process images faster by reducing the number of tiles generated.")) { mut v =>
+        v.field("in", s.t("CUSTOM TILE SIZE"), s.tile_text, ui.FieldSpec { w: .Fixed { pt: 220.0 }, style: st }, { move text => Msg.TileSize(text.clone()) })
+    }
+    flag(s, mut v, l, "tta", "TTA Mode", "Enable Test Time Augmentation for better results, such as removing artifacts BUT this will increase the processing time by 8x!", s.settings.ttaMode, .Tta)
+    setting(mut v, l, "keep", s.t("Keep Imagine loaded"), s.t("Faster next run, but uses about 8 GB of memory. Changes apply after your next run.")) { mut v =>
+        let minutes = s.settings.keepModelMinutes
+        v.text("v", if minutes == 0 { s.t("Instant unload") } else { s.tv("{minutes} min", "minutes", "$minutes") }, hint)
+        slider(mut v, l, "s", minutes, 25, 260.0, |r| Msg.KeepModel(r))
+        v.text_box("n", "Upscayl Imagine is not ported yet; the value is stored.", .Fill, .Hug, hint)
+    }
+    setting(mut v, l, "custom", s.t("ADD CUSTOM MODELS"), s.t("You can add your own models easily. For more details:")) { mut v =>
+        button(mut v, l, "link", s.t("Custom Models Repository"), 240.0, .Open(core.models.CUSTOM_MODELS_LINK.clone()))
+        if s.settings.customModelsPath is .Some(path) {
+            v.text("p", tail(path, 60), hint)
+            v.text("n", "${s.t("Imported Custom Models")}: ${s.custom.len()}", hint)
+        }
+        button(mut v, l, "pick", s.t("Select Folder"), 160.0, .PickModels)
+    }
+}
+
+fn image_settings(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
+    let st = input_style(mut v, l)
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let warn = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.destructive)
+    setting(mut v, l, "format", s.t("SAVE IMAGE AS"), "") { mut v => format_chips(s, mut v, l, 90.0) }
+    flag(s, mut v, l, "meta", "COPY IMAGE METADATA", "Keep original image metadata (EXIF) in the upscaled image.", s.settings.copyMetadata, .Metadata)
+    setting(mut v, l, "scale", "${s.t("Image Scale")} ${s.ltr("(${s.settings.scale}X)")}", s.t("Anything above 4X (except 16X Double Upscayl) only resizes the image and does not use AI upscaling.")) { mut v =>
+        scale_chips(s, mut v, l, 54.0)
+        if s.settings.useCustomWidth {
+            v.text_box("off", "Disabled while a custom output width is on.", .Fill, .Hug, hint)
+        } else {
+            v.field("in", s.t("Custom"), s.scale_text, ui.FieldSpec { w: .Fixed { pt: 120.0 }, style: st }, { move text => Msg.ScaleText(text.clone()) })
+            let n = std.num.parse_u64(s.settings.scale) catch { _ => 4u64 }
+            if n > 5 { v.text_box("w", s.t("Anything above 5X may cause performance issues on some devices!"), .Fill, .Hug, warn) }
+        }
+    }
+    setting(mut v, l, "width", s.t("CUSTOM OUTPUT WIDTH"), s.t("Use a custom width for the output images. The height will be adjusted automatically. Enabling this will override the scale setting.")) { mut v =>
+        switch(mut v, l, "sw", s.settings.useCustomWidth, .Toggle(.CustomWidth))
+        if s.settings.useCustomWidth {
+            v.field("in", s.t("CUSTOM OUTPUT WIDTH"), s.width_text, ui.FieldSpec { w: .Fixed { pt: 220.0 }, style: st }, { move text => Msg.WidthText(text.clone()) })
+        }
+    }
+    setting(mut v, l, "compression", "${s.t("Image Compression")} ${s.ltr("(${s.settings.compression}%)")}", s.t("PNG compression is lossless, so it might not reduce the file size significantly and higher compression values might affect the performance. JPG and WebP compression is lossy.")) { mut v =>
+        slider(mut v, l, "s", s.settings.compression, 100, 260.0, |r| Msg.Compression(r))
+    }
+    setting(mut v, l, "remember", s.t("SAVE OUTPUT FOLDER"), s.t("If enabled, the output folder will be remembered between sessions.")) { mut v =>
+        switch(mut v, l, "sw", s.settings.rememberOutputFolder, .Toggle(.RememberOutput))
+        if s.settings.savedOutputPath is .Some(path) { v.text("p", tail(path, 60), hint) }
+    }
+    flag(s, mut v, l, "overwrite", "OVERWRITE PREVIOUS UPSCALE", "If enabled, Upscayl will process the image again instead of loading it directly.", s.settings.overwrite, .Overwrite)
+    setting(mut v, l, "history", s.t("HISTORY FOLDER"), s.t("Upscayl saves a copy of each original and result here for the History tab.")) { mut v =>
+        if s.settings.historyFolder is .Some(path) { v.text("p", tail(path, 60), hint) }
+        button(mut v, l, "pick", s.t("Select Folder"), 160.0, .PickHistory)
+        v.text_box("n", "History is not ported yet; the folder is stored.", .Fill, .Hug, hint)
+    }
+}
+
+fn system(s: State, mut v: ui.View<Msg>, l: Look) {
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    flag(s, mut v, l, "notify", "TURN OFF NOTIFICATIONS", "If enabled, Upscayl will not send any system notifications on success or failure.", s.settings.turnOffNotifications, .Notifications)
+    setting(mut v, l, "update", s.t("AUTO UPDATE UPSCAYL"), "") { mut v =>
+        v.text_box("n", "This build has no updater.", .Fill, .Hug, hint)
+    }
+    setting(mut v, l, "contribute", s.t("HELP IMPROVE UPSCAYL"), "") { mut v =>
+        v.text_box("n", "This build collects no usage data.", .Fill, .Hug, hint)
+    }
+    setting(mut v, l, "reset", s.t("RESET UPSCAYL"), "") { mut v =>
+        button(mut v, l, "go", s.t("Reset"), 140.0, .ResetAll)
+    }
+    setting(mut v, l, "info", s.t("System Info"), "") { mut v =>
+        for i in 0..s.system.len() {
+            v.row_ix(i, ui.Box { w: .Fill }) { mut v => v.text_box("t", s.system[i], .Fill, .Hug, hint) }
+        }
+    }
+}
+
+fn logs(s: State, mut v: ui.View<Msg>, l: Look) {
+    let hint = ink(mut v, l, 11.0, ui.FACE_REGULAR, l.p.muted_fg)
+    button(mut v, l, "copy", if s.copied { s.t("COPIED ✅") } else { s.t("COPY LOGS 📋") }, 160.0, .CopyLogs)
+    if s.logs.is_empty() {
+        v.text("none", s.t("No logs to show"), hint)
+    } else {
+        let from = if s.logs.len() > 200 { s.logs.len() - 200 } else { 0u64 }
+        for i in from..s.logs.len() {
+            v.row_ix(i, ui.Box { w: .Fill }) { mut v => v.text_box("t", s.logs[i], .Fill, .Hug, hint) }
+        }
+    }
+}
+
+fn help(s: State, mut v: ui.View<Msg>, l: Look) {
+    setting(mut v, l, "help", s.t("Having issues?"), "") { mut v =>
+        button(mut v, l, "docs", s.t("🙏 GET HELP"), 160.0, .Open(DOCS.clone()))
+    }
+    setting(mut v, l, "donate", s.t("If you like what we do :)"), "") { mut v =>
+        button(mut v, l, "go", s.t("💎 DONATE"), 160.0, .Open(DONATE.clone()))
+    }
+}
+
+fn confirm(s: State, mut v: ui.View<Msg>, l: Look) {
+    let box = card(mut v, l, 14.0)
+    let name = ink(mut v, l, 14.0, ui.FACE_SEMIBOLD, l.p.fg)
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    v.col("confirm", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: box }) { mut v =>
+        v.text_box("t", s.t("Recommended Format Change"), .Fill, .Hug, name)
+        v.text_box("d", s.t("For better metadata compatibility across different systems, we recommend using JPG format. Would you like to change?"), .Fill, .Hug, hint)
+        v.row("r", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            button(mut v, l, "keep", s.tv("Keep {format}", "format", std.text.ascii_upper_str(s.settings.saveImageAs)), 130.0, .KeepFormat)
+            button(mut v, l, "jpg", s.t("Change to JPG"), 160.0, .ChangeToJpg)
+        }
+    }
+}

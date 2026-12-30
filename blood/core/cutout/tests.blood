@@ -1,0 +1,196 @@
+namespace core.cutout_tests
+
+fn script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Runs the fake engine and returns one tag per event.
+fn tags(bin: str, out: str, stop_first: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let events = std.sync.Channel<core.cutout.engine.Event>.new(0)
+    let stop = std.sync.Channel<bool>.new(1)
+    if stop_first { let _ = stop.try_send(true) }
+    core.cutout.engine.run(core.cutout.engine.Install { bin: bin.clone(), model: "/m.mnn" }, "/in.png", out, events, stop)
+    let seen: Vec<str> = Vec.new()
+    while true {
+        let next = events.try_recv()
+        match move next {
+            .Ok(.Progress { stage }) => seen.push(stage.clone()),
+            .Ok(.Done { width, height, .. }) => seen.push("done:${width}x$height"),
+            .Ok(.Failed { message }) => seen.push("failed:$message"),
+            .Ok(.Cancelled) => seen.push("cancelled"),
+            .Err(_) => break,
+        }
+    }
+    events.close_drain { move _ => {} }
+    stop.close_drain { move _ => {} }
+    std.text.join(seen, ",")
+}
+
+fn gone(path: str) -> bool needs { std.sys.Fs } { try { !std.sys.Fs.exists(path)? } catch { _ => false } }
+
+test "fake engine: success, error event, bad json, wrong path, exit without result, stop" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutout-engine")?
+        defer t.close()?
+        let root: str = t.path().clone()
+        let out = "$root/out.png"
+        // $$4 is --output's value.
+        script("$root/ok", "echo '{\"event\":\"progress\",\"stage\":\"loading-model\"}'; echo x > \"$$4\"; printf '{\"event\":\"result\",\"output\":\"%s\",\"width\":3,\"height\":2}' \"$$4\"")?
+        script("$root/err", "echo x > \"$$4\"; echo '{\"event\":\"error\",\"code\":7,\"message\":\"boom\"}'; exec sleep 20")?
+        script("$root/junk", "echo nope")?
+        script("$root/other", "echo '{\"event\":\"result\",\"output\":\"/elsewhere.png\",\"width\":1,\"height\":1}'")?
+        script("$root/crash", "echo dead >&2; exit 3")?
+        script("$root/slow", "echo x > \"$$4\"; exec sleep 20")?
+        assert tags("$root/ok", out, false) == "loading-model,done:3x2"
+        assert tags("$root/err", out, false) == "failed:WithoutBG failed (7): boom" && gone(out)
+        assert tags("$root/junk", out, false) == "failed:Invalid WithoutBG event"
+        assert tags("$root/other", out, false) == "failed:WithoutBG returned an unexpected output path"
+        assert tags("$root/crash", out, false) == "failed:dead"
+        assert tags("$root/slow", out, true) == "cancelled" && gone(out)
+        assert tags("$root/missing", out, false).starts_with("failed:")
+
+        assert core.cutout.engine.find(core.cutout.engine.roots(root, root), "linux-x64") is .None
+        std.sys.Fs.make_dir_all("$root/native/linux-x64")?
+        std.sys.Fs.make_dir_all("$root/models")?
+        std.sys.write_text("$root/native/linux-x64/withoutbg-mnn", "b")?
+        std.sys.write_text("$root/models/withoutbg.mnn", "m")?
+        assert core.cutout.engine.find(core.cutout.engine.roots(root, root), "linux-x64") is .Some(_)
+        assert core.cutout.engine.output_path("/d").len() == "/d/upscayl-without-background-".len() + 40
+    }
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "<unreadable>" }
+}
+
+fn count(dir: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)?.len() } catch { _ => 0u64 }
+}
+
+fn save(mut s: core.cutout.files.Saver, dir: str, name: str, data: str) -> str
+    needs { std.sys.Fs, std.sys.Random } {
+    try {
+        core.cutout.files.save(mut s, dir, name, "$dir/source.png", std.bytes.of_str(data).view_of())?
+    } catch { e => e.message.clone() }
+}
+
+test "saves never overwrite others and update their own file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutout-files")?
+        defer t.close()?
+        let dir: str = t.path().clone()
+        std.sys.write_text("$dir/source.png", "original")?
+        std.sys.write_text("$dir/result.png", "unrelated")?
+        let s = core.cutout.files.Saver {}
+        assert save(mut s, dir, "result.png", "one") == "$dir/result (1).png"
+        assert save(mut s, dir, "result.png", "two") == "$dir/result (1).png"
+        assert read("$dir/result (1).png") == "two" && read("$dir/result.png") == "unrelated"
+        // Changed by someone else: a new destination.
+        std.sys.write_text("$dir/result (1).png", "external edit")?
+        assert save(mut s, dir, "result.png", "three") == "$dir/result (2).png"
+        assert read("$dir/result (1).png") == "external edit"
+        // No temporaries left.
+        assert count(dir) == 4
+        // Only the last 64 destinations are remembered.
+        for id in 0u64..64u64 { let _ = save(mut s, dir, "$id.png", "a") }
+        assert save(mut s, dir, "0.png", "b") == "$dir/0.png"
+        let _ = save(mut s, dir, "64.png", "a")
+        assert save(mut s, dir, "1.png", "b") == "$dir/1 (1).png"
+    }
+}
+
+test "numbered names fit the filesystem limit" {
+    for length in [250u64, 251, 252, 255, 256] {
+        let name = ""
+        for _ in 0..length - 4 { name.push_byte(97u8) }
+        let full = "$name.png"
+        assert core.cutout.files.numbered_name(full, 0).len() == std.num.min(length, 255u64)
+        assert core.cutout.files.numbered_name(full, 1).len() == std.num.min(length + 4, 255u64)
+    }
+    let long = ""
+    for _ in 0u64..100u64 { long.push("猫") }
+    for i in [0u64, 1, 9, 10, 99, 100, 999] {
+        let name = core.cutout.files.numbered_name("$long-no-background.png", i)
+        assert name.len() <= 255 && name.ends_with(".png")
+    }
+}
+
+test "validation, export, handoff and cleanup" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutout-export")?
+        defer t.close()?
+        let dir: str = t.path().clone()
+        let gen = core.cutout.engine.output_path(dir)
+        std.sys.write_text(gen, "cutout")?
+        std.sys.write_text("$dir/source.png", "original")?
+        assert core.cutout.files.is_generated(dir, gen)
+        assert !core.cutout.files.is_generated(dir, "$dir/source.png")
+        assert !core.cutout.files.is_generated("$dir/other", gen)
+        let link = core.cutout.engine.output_path(dir)
+        std.sys.Fs.symlink("$dir/source.png", link)?
+        assert !core.cutout.files.is_generated(dir, link)
+
+        let png: Vec<u8> = Vec.new()
+        for b in [137u8, 80, 78, 71, 13, 10, 26, 10] { png.push(b) }
+        let ok = try { core.cutout.files.validate(dir, gen, png.view_of())?; true } catch { _ => false }
+        let bad = try { core.cutout.files.validate(dir, gen, std.bytes.of_str("nope").view_of())?; true } catch { _ => false }
+        assert ok && !bad
+
+        let first = try { core.cutout.files.export(dir, gen, "$dir/out", false, Vec<u8>.new().view_of())? } catch { e => e.message.clone() }
+        assert first == "$dir/out.png" && read(first) == "cutout"
+        let again = try { core.cutout.files.export(dir, gen, "$dir/out.png", false, Vec<u8>.new().view_of())? } catch { _ => "refused" }
+        assert again == "refused"
+        let forced = try { core.cutout.files.export(dir, gen, "$dir/out.png", true, png.view_of())? } catch { e => e.message.clone() }
+        assert forced == first && read(first) != "cutout"
+
+        let h = "$dir/handoffs"
+        let live = try { core.cutout.files.handoff(dir, h, gen, png.view_of())? } catch { _ => "" }
+        assert live.starts_with("$h/handoff-")
+        let dead = "$h/handoff-2147483647-11111111-1111-4111-8111-111111111111.png"
+        let archived = "$h/handoff-2147483647-22222222-2222-4222-8222-222222222222.png"
+        std.sys.write_text(dead, "")?
+        std.sys.write_text(archived, "")?
+        let keep: Vec<str> = Vec.new()
+        keep.push(archived.clone())
+        core.cutout.files.clean_up(h, keep)
+        assert count(h) == 2 && gone(dead) && !gone(live)
+    }
+}
+
+fn pixels(w: u64, h: u64, a: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(w * h * 4, 200u8)
+    for i in 0..w * h { v[i * 4 + 3] = a }
+    v
+}
+
+test "compose: feather, shadow, backdrop" {
+    let px = pixels(40, 40, 0u8)
+    for y in 10u64..30u64 {
+        for x in 10u64..30u64 { px[(y * 40 + x) * 4 + 3] = 255u8 }
+    }
+    let soft = px.clone()
+    core.cutout.compose.feather(mut soft, 40, 40, 2.0)
+    // Edge softened, centre and outside unchanged.
+    assert soft[(20 * 40 + 20) * 4 + 3] == 255u8 && soft[(20 * 40 + 8) * 4 + 3] == 0u8
+    assert soft[(20 * 40 + 10) * 4 + 3] < 255u8 && soft[(20 * 40 + 10) * 4 + 3] > 0u8
+
+    let big = pixels(200, 200, 0u8)
+    for y in 50u64..150u64 {
+        for x in 50u64..150u64 { big[(y * 200 + x) * 4 + 3] = 255u8 }
+    }
+    core.cutout.compose.drop_shadow(mut big, 200, 200, core.cutout.compose.Shadow { enabled: true, opacity: 100, blur: 0, offset: 100 })
+    // reach = 12px: black shadow below the square, nothing above it.
+    assert big[(155 * 200 + 100) * 4 + 3] == 255u8 && big[(155 * 200 + 100) * 4] == 0u8
+    assert big[(45 * 200 + 100) * 4 + 3] == 0u8 && big[(100 * 200 + 100) * 4] == 200u8
+
+    let half = pixels(2, 1, 128u8)
+    core.cutout.compose.backdrop(mut half, 2, 1, .Solid { rgb: 0x000000u32 })
+    assert half[0] == 100u8 && half[3] == 255u8
+
+    assert core.cutout.compose.untouched(core.cutout.compose.Look {})
+    assert !core.cutout.compose.untouched(core.cutout.compose.Look { feather: 1.0 })
+}

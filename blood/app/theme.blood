@@ -1,0 +1,58 @@
+/// The 12 themes of renderer/components/theme/themes.ts. Colours are the oklch
+/// tokens of renderer/styles/themes.css converted to sRGB. `upscayl` is its
+/// translucent zinc palette flattened over its background (no blur or gradient).
+namespace upscayl
+
+@derive(Copy)
+pub struct Palette {
+    light: bool,
+    bg: u32,
+    card: u32,
+    popover: u32,
+    fg: u32,
+    muted_fg: u32,
+    primary: u32,
+    primary_fg: u32,
+    secondary: u32,
+    accent: u32,
+    border: u32,
+    destructive: u32,
+}
+
+pub const THEMES: [str; 12] = ["upscayl", "light", "dark", "claude", "rose-bloom", "catppuccin-mocha", "tokyo-night-day", "tokyo-night", "gruvbox", "nord", "everforest", "solarized-light"]
+
+pub fn theme_label(id: str) -> str {
+    match id {
+        "upscayl" => "Upscayl",
+        "light" => "Light",
+        "dark" => "Dark",
+        "claude" => "Claude",
+        "rose-bloom" => "Rose Bloom",
+        "catppuccin-mocha" => "Catppuccin Mocha",
+        "tokyo-night-day" => "Tokyo Night Day",
+        "tokyo-night" => "Tokyo Night",
+        "gruvbox" => "Gruvbox",
+        "nord" => "Nord",
+        "everforest" => "Everforest",
+        "solarized-light" => "Solarized Light",
+        _ => "Upscayl",
+    }
+}
+
+/// Unknown ids give the default theme.
+pub fn palette(id: str) -> Palette {
+    match id {
+        "light" => Palette { light: true, bg: 0xf3f3f3u32, card: 0xffffffu32, popover: 0xffffffu32, fg: 0x0a0a0au32, muted_fg: 0x6f6f6fu32, primary: 0x171717u32, primary_fg: 0xfafafau32, secondary: 0xebebebu32, accent: 0xe4e4e4u32, border: 0xd7d7d7u32, destructive: 0xe54b4fu32 },
+        "dark" => Palette { light: false, bg: 0x0a0a0au32, card: 0x131313u32, popover: 0x161616u32, fg: 0xfafafau32, muted_fg: 0xa4a4a4u32, primary: 0xfafafau32, primary_fg: 0x0a0a0au32, secondary: 0x1c1c1cu32, accent: 0x242424u32, border: 0x282828u32, destructive: 0xff5b5bu32 },
+        "claude" => Palette { light: false, bg: 0x262624u32, card: 0x30302eu32, popover: 0x343432u32, fg: 0xc3c0b6u32, muted_fg: 0xb7b5a9u32, primary: 0xd97757u32, primary_fg: 0xffffffu32, secondary: 0x3a3a38u32, accent: 0x434341u32, border: 0x474745u32, destructive: 0xef4444u32 },
+        "rose-bloom" => Palette { light: false, bg: 0x120b0bu32, card: 0x1b1414u32, popover: 0x1f1717u32, fg: 0xfafafau32, muted_fg: 0xa3a3a3u32, primary: 0xff6b6eu32, primary_fg: 0x171717u32, secondary: 0x251d1du32, accent: 0x302424u32, border: 0x312929u32, destructive: 0x930909u32 },
+        "catppuccin-mocha" => Palette { light: false, bg: 0x1e1e2eu32, card: 0x282838u32, popover: 0x2b2b3cu32, fg: 0xcdd6f4u32, muted_fg: 0xa6adc8u32, primary: 0xcba6f7u32, primary_fg: 0x1e1e2eu32, secondary: 0x313243u32, accent: 0x3a3a4fu32, border: 0x3e3f50u32, destructive: 0xf38ba8u32 },
+        "tokyo-night-day" => Palette { light: true, bg: 0xcdd2e0u32, card: 0xd8ddebu32, popover: 0xd8ddebu32, fg: 0x6172b0u32, muted_fg: 0x6b7badu32, primary: 0x2e7de9u32, primary_fg: 0xfafafcu32, secondary: 0xc5cad8u32, accent: 0xbdc3d4u32, border: 0xb2b7c4u32, destructive: 0xf52a65u32 },
+        "tokyo-night" => Palette { light: false, bg: 0x1a1b26u32, card: 0x232430u32, popover: 0x272834u32, fg: 0xcdd4f4u32, muted_fg: 0x9ea3bbu32, primary: 0x7aa2f7u32, primary_fg: 0xf9fafcu32, secondary: 0x2d2e3au32, accent: 0x353745u32, border: 0x3a3b47u32, destructive: 0xf75d59u32 },
+        "gruvbox" => Palette { light: false, bg: 0x1d2021u32, card: 0x272a2bu32, popover: 0x2a2d2eu32, fg: 0xebdbb2u32, muted_fg: 0xa89984u32, primary: 0xfe8019u32, primary_fg: 0x1d2021u32, secondary: 0x303435u32, accent: 0x393d3eu32, border: 0x3d4142u32, destructive: 0xfb4934u32 },
+        "nord" => Palette { light: false, bg: 0x2e3440u32, card: 0x383e4bu32, popover: 0x3c424fu32, fg: 0xeceff4u32, muted_fg: 0xd8dee9u32, primary: 0x88c0d0u32, primary_fg: 0x2e3440u32, secondary: 0x434956u32, accent: 0x4b5262u32, border: 0x505764u32, destructive: 0xbf616au32 },
+        "everforest" => Palette { light: false, bg: 0x1e2326u32, card: 0x282d30u32, popover: 0x2b3134u32, fg: 0xd3c6aau32, muted_fg: 0x9da9a0u32, primary: 0xa7c080u32, primary_fg: 0x1e2326u32, secondary: 0x32373au32, accent: 0x3a4044u32, border: 0x3e4447u32, destructive: 0xe67e80u32 },
+        "solarized-light" => Palette { light: true, bg: 0xf1ead7u32, card: 0xfdf6e3u32, popover: 0xfdf6e3u32, fg: 0x465960u32, muted_fg: 0x74868bu32, primary: 0x268bd2u32, primary_fg: 0xfdf6e3u32, secondary: 0xe9e2cfu32, accent: 0xe4dbc5u32, border: 0xd5cfbcu32, destructive: 0xdc322fu32 },
+        _ => Palette { light: false, bg: 0x18181bu32, card: 0x252528u32, popover: 0x262629u32, fg: 0xfafafau32, muted_fg: 0x9f9fa9u32, primary: 0x71717bu32, primary_fg: 0xfafafau32, secondary: 0x26262au32, accent: 0x35353bu32, border: 0x303033u32, destructive: 0xff6467u32 },
+    }
+}

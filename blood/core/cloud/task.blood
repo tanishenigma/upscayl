@@ -1,0 +1,213 @@
+/// Upload, status polling, verified download, and credit maths
+/// (cloud-upscayl.ts, calculate-image-credits.ts).
+namespace core.cloud
+
+pub const MAX_UPLOAD: u64 = 30 * 1024 * 1024
+
+pub const MODELS: [str; 12] = [
+    "standard-4x", "lite-4x", "digital-art-4x", "digital-art-plus-4x", "quick-clear-4x", "crystal-plus-4x",
+    "clear-boost-4x", "natural-max-4x", "natural-plus-4x", "nature-boost-4x", "pure-boost-4x", "texture-boost-4x",
+]
+
+/// common/models-list.ts CLOUD_MODELS ids.
+pub fn model_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for m in MODELS { v.push("upscayl-$m") }
+    v
+}
+
+pub struct Profile {
+    subscribed: bool = false,
+    extra_credits: f64 = 0.0,
+    on_trial: bool = false,
+    had_extra_update: bool = false,
+    business: bool = false,
+    max_override: f64 = 0.0,
+}
+
+pub struct Pricing {
+    can_enhance: bool = false,
+    max_megapixels: f64 = 16.0,
+}
+
+pub fn pricing_of(p: Profile) -> Pricing {
+    let trial = p.on_trial && !p.had_extra_update
+    let paid = !trial && (p.subscribed || p.extra_credits != 0.0)
+    let limit = if trial { 64.0 } else { 16.0 }
+    if paid { let paid_limit: f64 = if p.business { 512.0 } else { 256.0 }
+        limit = paid_limit }
+    Pricing { can_enhance: paid, max_megapixels: if p.max_override > limit { p.max_override } else { limit } }
+}
+
+pub fn tier_credits(tier: str) -> u64 { if tier == "pro" { 1 } else if tier == "max" { 2 } else { 0 } }
+
+pub fn image_credits(width: u64, height: u64, scale: u64, model: str, max_megapixels: f64, face: str, detail: str) -> u64 {
+    let pixels = (width * scale).to_f64() * (height * scale).to_f64()
+    // One decimal, as toFixed(1); zero counts as 0.1.
+    let tenths = ((pixels / 100_000.0) + 0.5).to_u64()
+    let mp = if tenths == 0 { 0.1 } else { tenths.to_f64() / 10.0 }
+    if mp > max_megapixels { mp = max_megapixels }
+    let fast = model == "quick-clear-4x" || model == "upscayl-lite-4x"
+    let credits = if mp > 512.0 { if fast { 3u64 } else { 6u64 } } else if mp > 256.0 { if fast { 2u64 } else { 3u64 } } else { 1u64 }
+    credits + tier_credits(face) + tier_credits(detail)
+}
+
+pub struct Job {
+    image: str,
+    output_dir: str,
+    model: str,
+    scale: str = "4",
+    save_as: str = "png",
+    compression: str = "0",
+    overwrite: bool = false,
+    face: str = "off",
+    detail: str = "off",
+}
+
+pub struct Done {
+    output: str,
+    task: str,
+}
+
+pub fn output_path(job: Job) -> str {
+    let name = last_segment(job.image, "/")
+    let parts = name.split(".")
+    if parts.len() > 1 && !(parts.len() == 2 && parts[0].is_empty()) {
+        let _ = parts.pop() catch { _ => "" }
+    }
+    let stem = std.text.join(parts, ".")
+    "${job.output_dir}/${stem}_upscayl_cloud_${job.scale}x_${job.model}.${job.save_as}"
+}
+
+pub fn image_type(head: [u8]) -> str fails { Error } {
+    if head.len() >= 8 && head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4eu8 && head[3] == 0x47u8
+        && head[4] == 0x0du8 && head[5] == 0x0au8 && head[6] == 0x1au8 && head[7] == 0x0au8 { return "image/png" }
+    if head.len() >= 3 && head[0] == 0xffu8 && head[1] == 0xd8u8 && head[2] == 0xffu8 { return "image/jpeg" }
+    if head.len() >= 12 && head[0] == 82u8 && head[1] == 73u8 && head[2] == 70u8 && head[3] == 70u8
+        && head[8] == 87u8 && head[9] == 69u8 && head[10] == 66u8 && head[11] == 80u8 { return "image/webp" }
+    fail err("Choose a PNG, JPG or WebP image for Cloud.")
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+fn sniff(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail err("Could not read the image.") }
+    image_type(bytes.view_of())?
+}
+
+/// https only, no redirects, magic check, temp file then rename or exclusive copy.
+pub fn download(cfg: Config, link: str, output: str, overwrite: bool, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    if !allowed(cfg, link) { fail err("Invalid Cloud download link.") }
+    let dir = core.paths.directory(output)
+    let temp = "$dir/.upscayl-${random_token()?}.tmp"
+    defer remove(temp)
+    let r = send(cfg, Http { url: link.clone(), output: temp.clone() }, stop)?
+    if r.status != 200 { fail Error { message: "Could not download the Cloud result.", status: r.status } }
+    let _ = sniff(temp)?
+    try {
+        if overwrite {
+            std.sys.Fs.rename(temp, output)?
+        } else {
+            let _ = std.sys.Fs.copy_file_with(temp, output, std.sys.CopyOptions { overwrite: std.sys.CopyOverwrite.FailIfExists })?
+        }
+    } catch {
+        _ => fail err("Could not save the Cloud result."),
+    }
+}
+
+fn remove(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+}
+
+fn validate(job: Job) fails { Error } {
+    let scale = std.num.parse_u64(job.scale) catch { _ => 0u64 }
+    let known = false
+    for m in model_ids() {
+        if m == job.model { known = true }
+    }
+    if !known || scale < 1 || scale > 16 || job.scale != "$scale" || !(job.save_as == "png" || job.save_as == "jpg" || job.save_as == "webp") {
+        fail err("Unsupported Cloud model, scale or image format.")
+    }
+    for t in [job.face.clone(), job.detail.clone()] {
+        if !(t == "off" || t == "pro" || t == "max") { fail err("Unsupported Cloud enhancement tier.") }
+    }
+}
+
+fn post(mut client: Client, move h: Http, user: str, stop: std.sync.Channel<bool>) -> std.json.Value
+    needs { std.sys.Process } fails { Error } {
+    h.token = id_token(mut client, stop)?
+    if uid(client)? != user { fail err("Cloud account changed.") }
+    let r = send(client.cfg, h, stop)?
+    if r.status == 0 { fail stopped() }
+    if r.status < 200 || r.status >= 300 {
+        let message = if !r.body.is_empty() && r.body.len() < 300 { r.body.clone() } else { "Cloud request failed (${r.status})." }
+        fail Error { message, status: r.status }
+    }
+    let v = parse(r.body)?
+    if string(v, "status") != "success" || at(v, "data").is_null() { fail err("Invalid Cloud response.") }
+    at(v, "data").clone()
+}
+
+fn stopped() -> Error { err("Stopped waiting. A submitted Cloud task may still finish and use credits.") }
+
+/// Blocking; run it in a worker. Percentages go to `progress`, a value on
+/// `stop` abandons the wait.
+pub fn upscale(mut client: Client, job: Job, progress: std.sync.Channel<str>, stop: std.sync.Channel<bool>) -> Done
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let user = uid(client) catch { _ => fail err("Log in from the settings menu to use Upscayl Cloud.") }
+    validate(job)?
+    let output = output_path(job)
+    if !job.overwrite && exists(output) { fail err("Cloud output already exists. Choose another folder or enable overwrite.") }
+    let info = try { std.sys.Fs.stat(job.image)? } catch { _ => fail err("Choose a single image up to 30 MiB for Cloud.") }
+    if !(info.kind is std.sys.FileKind.File) || info.len > MAX_UPLOAD { fail err("Choose a single image up to 30 MiB for Cloud.") }
+    let mime = sniff(job.image)?
+    let parts = [
+        Part { name: "userId", value: user.clone() },
+        Part { name: "model", value: job.model.clone() },
+        Part { name: "enhanceFace", value: job.face.clone() },
+        Part { name: "restoreDetails", value: job.detail.clone() },
+        Part { name: "scale", value: job.scale.clone() },
+        Part { name: "saveImageAs", value: job.save_as.clone() },
+        Part { name: "compression", value: job.compression.clone() },
+        Part { name: "file", value: job.image.clone(), mime, filename: last_segment(job.image, "/") },
+    ]
+    let start = std.perf.now_ns()
+    let form: Vec<Part> = Vec.new()
+    for p in parts { form.push(Part { name: p.name.clone(), value: p.value.clone(), mime: p.mime.clone(), filename: p.filename.clone() }) }
+    let url = "${client.cfg.functions}/startTask"
+    let task = string(post(mut client, Http { method: "POST", url, parts: form }, user, stop)?, "taskId")
+    if task.is_empty() { fail err("Cloud did not return a task ID.") }
+    let _ = progress.try_send("0%")
+    let query = "{\"data\":${object(["userId", "taskId"], [user.clone(), task.clone()])}}"
+    while true {
+        try { std.tasks.sleep(std.time.millis(client.cfg.poll_ms.to_i64()))? } catch { _ => fail stopped() }
+        if core.engine.stop_requested(stop) { fail stopped() }
+        if std.perf.now_ns() - start > client.cfg.timeout_ms * 1_000_000 { fail err("Cloud timed out. Check your Cloud history.") }
+        let url = "${client.cfg.functions}/getTaskStatus"
+        let t = post(mut client, Http { method: "POST", url, content_type: "application/json", body: query.clone() }, user, stop)?
+        let status = string(t, "status")
+        if status == "PROCESS_FAILED" || status == "UPLOAD_FAILED" {
+            let why = string(t, "error")
+            fail err(if why.is_empty() { "Cloud upscaling failed." } else { why })
+        }
+        if status == "PROCESSED" {
+            let link = try { string(at(t, "files").at(0)?, "downloadLink") } catch { _ => "" }
+            if link.is_empty() { fail err("Missing Cloud download link.") }
+            let _ = progress.try_send("Saving...")
+            download(client.cfg, link, output, job.overwrite, stop)?
+            return Done { output, task }
+        }
+        let p = at(t, "progress")
+        let text = p.as_str() ?? p.encode()
+        try {
+            let n = std.num.parse_f64(text.replace("%", ""))?
+            let _ = progress.try_send("${(n + 0.5).to_u64()}%")
+        } catch {
+            _ => {}
+        }
+    }
+    fail stopped()
+}

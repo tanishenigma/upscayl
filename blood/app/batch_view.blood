@@ -1,0 +1,75 @@
+/// Batch mode viewport: the selected image (or its before/after) and a paged
+/// thumbnail strip.
+namespace upscayl
+
+fn art(s: State, path: str, side: u64) -> Option<Art> {
+    s.art.lookup(art_key(path, side))
+}
+
+pub fn batch_view(s: State, mut v: ui.View<Msg>, l: Look, pw: f32, ph: f32) {
+    let .Some(b) = s.batch else { return }
+    let sub = centered(mut v, l, 13.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let strip_w: f32 = 110.0
+    let area_w = pw - strip_w - 12.0
+    v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+            let input = art(s, b.files[b.selected], LARGE)
+            if input is .Some(a) && !a.id.is_none() {
+                let (w, h) = contain(a.w, a.h, area_w, ph - 110.0)
+                let out = b.outputs[b.selected]
+                let result = if out.is_empty() { Option<Art>.None } else { art(s, out, LARGE) }
+                if result is .Some(r) && !r.id.is_none() {
+                    compare(mut v, l, a.id, r.id, w, h, s.split, s.t("Original"), s.t("Upscayled"), |r| Msg.Split(r))
+                } else {
+                    v.image("one", ui.Size { w, h }, a.id)
+                }
+            } else {
+                v.text_box("wait", if input is .Some(_) { "Preview unavailable" } else { "Loading image..." }, .Fill, .Hug, sub)
+            }
+            v.text_box("name", tail(core.paths.file_name(b.files[b.selected]), 40), .Fill, .Hug, sub)
+            if !s.running {
+                let st = chip(mut v, l, false, 10.0, 12.0)
+                v.row("tools", ui.Box { gap: 8.0, w: .Hug }) { mut v =>
+                    v.button_box("clear", s.t("Clear All"), .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, st, .Reset)
+                    if !b.out_folder.is_empty() {
+                        v.button_box("open", s.t("Open Upscayled Folder"), .Fixed { pt: 200.0 }, .Fixed { pt: 30.0 }, st, .OpenOutput)
+                    }
+                }
+            }
+        }
+        strip(s, mut v, l, strip_w)
+    }
+}
+
+fn strip(s: State, mut v: ui.View<Msg>, l: Look, width: f32) {
+    let .Some(b) = s.batch else { return }
+    let note = centered(mut v, l, 11.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let off = v.style(ui.Style { color: .Some(rgb(l.p.destructive, 1.0)), font: font(l, 11.0, ui.FACE_REGULAR, ui.TextAlign.Center) })
+    let step = chip(mut v, l, false, 9.0, 12.0)
+    let end = std.num.min((b.page + 1) * PAGE, b.files.len())
+    v.col("strip", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, align: ui.Align.Center }) { mut v =>
+        v.text_box("n", "${b.files.len()} images", .Fill, .Hug, note)
+        for i in b.page * PAGE..end {
+            // After a run, a file without a result failed: shown, not selectable.
+            let failed = !b.out_folder.is_empty() && b.outputs[i].is_empty()
+            let frame = v.style(ui.Style {
+                bg: .Some(rgb(l.p.fg, 0.04)), radius: 12.0, border_w: if i == b.selected { 2.0 } else { 1.0 },
+                border: .Some(if i == b.selected { rgb(l.p.fg, 0.9) } else { rgb(l.p.border, 1.0) }),
+            })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 96.0 }, gap: 2.0, style: frame, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+                if !failed { v.on_click(.Select(i)) }
+                if art(s, b.files[i], THUMB) is .Some(a) && !a.id.is_none() {
+                    let (w, h) = contain(a.w, a.h, 90.0, 70.0)
+                    v.image("t", ui.Size { w, h }, a.id)
+                }
+                v.text_box("f", tail(core.paths.file_name(b.files[i]), 12), .Fill, .Hug, if failed { off } else { note })
+            }
+        }
+        if b.files.len() > PAGE {
+            v.row("pages", ui.Box { gap: 6.0, w: .Hug }) { mut v =>
+                v.button_box("prev", "‹", .Fixed { pt: 44.0 }, .Fixed { pt: 26.0 }, step, .Page(if b.page > 0 { b.page - 1 } else { 0u64 }))
+                v.button_box("next", "›", .Fixed { pt: 44.0 }, .Fixed { pt: 26.0 }, step, .Page(b.page + 1))
+            }
+        }
+    }
+}

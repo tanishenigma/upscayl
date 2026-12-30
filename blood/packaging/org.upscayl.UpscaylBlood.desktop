@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Upscayl (Blood)
+GenericName=AI Image Upscaler
+Comment=Upscale images with AI
+Exec=upscayl-blood
+Icon=org.upscayl.UpscaylBlood
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;ImageProcessing;
+Keywords=upscale;enlarge;ai;esrgan;
+StartupWMClass=upscayl

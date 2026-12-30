@@ -1,0 +1,452 @@
+/// PKCE sign-in over a loopback callback, the Firebase Auth REST calls, and the
+/// session kept in the OS keyring through `secret-tool`.
+namespace core.cloud
+
+pub const LOGIN_TIMEOUT_MS: u64 = 300_000
+
+pub struct Session {
+    refresh_token: str = "",
+    id_token: str = "",
+    /// Monotonic; 0 forces a refresh.
+    expires_ns: u64 = 0,
+    uid: str = "",
+    email: str = "",
+    name: str = "",
+    photo: str = "",
+    /// desktopSessionId claim.
+    device: str = "",
+}
+
+/// What goes to the keyring. The short-lived ID token stays in memory.
+@derive(std.Json)
+struct Saved {
+    refresh_token: str,
+    uid: str,
+    email: str,
+    name: str,
+    photo: str,
+}
+
+pub struct Client {
+    cfg: Config,
+    /// Path or name of secret-tool.
+    keyring: str = "secret-tool",
+    /// Opens web pages and the sign-in page.
+    opener: str = "xdg-open",
+    session: Option<Session> = Option.None,
+    /// False once the keyring failed: the session then lives in memory only.
+    secure: bool = true,
+}
+
+fn b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+pub fn random_token() -> str needs { std.sys.Random } fails { Error } {
+    try { b64url(std.sys.Random.bytes(32)?.view_of()) } catch { _ => fail err("No random source.") }
+}
+
+pub fn challenge(verifier: str) -> str { b64url(std.crypto.sha256(std.bytes.of_str(verifier).view_of())) }
+
+pub fn percent_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 {
+            let i = b.to_u64()
+            out.push(printable(i))
+        } else {
+            let hi = (b.to_u64()) / 16
+            let lo = (b.to_u64()) % 16
+            out.push("%")
+            out.push(hex[hi..hi + 1].clone())
+            out.push(hex[lo..lo + 1].clone())
+        }
+    }
+    out
+}
+
+fn printable(code: u64) -> str {
+    let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    table[code - 32..code - 31].clone()
+}
+
+pub fn connect_url(cfg: Config, redirect: str, state: str, verifier: str) -> str {
+    "${cfg.origin}/desktop/connect?redirect_uri=${percent_encode(redirect)}&state=$state&code_challenge=${challenge(verifier)}&code_challenge_method=S256"
+}
+
+pub enum Callback {
+    Invalid,
+    Cancelled,
+    Code { code: str },
+}
+
+fn url_token(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+/// Strict: GET /callback, exact Host, exact state, 43-character code.
+pub fn check_callback(request: str, port: u16, state: str) -> Callback {
+    let lines = request.split("\r\n")
+    if lines.len() == 0 { return .Invalid }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0] != "GET" { return .Invalid }
+    let target = first[1].split("?")
+    if target.len() != 2 || target[0] != "/callback" { return .Invalid }
+    let hosts = 0u64
+    for l in lines {
+        if std.text.ascii_lower_str(l).starts_with("host:") {
+            if l[5..l.len()].trim() != "127.0.0.1:$port" { return .Invalid }
+            hosts += 1
+        }
+    }
+    if hosts != 1 { return .Invalid }
+    let got_state = ""
+    let code = ""
+    let error = ""
+    for pair in target[1].split("&") {
+        let kv = pair.split("=")
+        if kv.len() != 2 { continue }
+        if kv[0] == "state" && got_state.is_empty() { got_state = kv[1].clone() }
+        if kv[0] == "code" && code.is_empty() { code = kv[1].clone() }
+        if kv[0] == "error" && error.is_empty() { error = kv[1].clone() }
+    }
+    if got_state != state { return .Invalid }
+    if !code.is_empty() {
+        if code.len() == 43 && url_token(code) { return .Code { code } }
+        return .Invalid
+    }
+    if error == "access_denied" { .Cancelled } else { .Invalid }
+}
+
+pub struct Listener {
+    fd: std.os.Fd,
+    port: u16,
+}
+
+pub fn listen() -> Listener needs { std.sys.Net } fails { Error } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            let port = std.sys.Net.local_port(fd)?
+            Listener { fd, port }
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            },
+        }
+    } catch {
+        _ => fail err("No callback port."),
+    }
+}
+
+fn reply(fd: std.os.Fd, status: str, text: str) needs { std.sys.Net } {
+    let head = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: ${text.len()}\r\n\r\n$text"
+    try { std.sys.Net.send(fd, std.bytes.of_str(head).view_of())? } catch { _ => {} }
+}
+
+/// Request head, or "" if the peer stalls or sends too much.
+fn read_head(fd: std.os.Fd) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    let waited = 0u64
+    while waited < 2000 && got.len() < 8192 {
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        try {
+            let n = std.sys.Net.recv_upto(fd, mut chunk, 2048)?
+            if n == 0 { break }
+            got.push_bytes(chunk.view_of())
+            let text = try { got.to_str()? } catch { _ => "" }
+            if text.contains("\r\n\r\n") { return text }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                try { std.tasks.sleep(std.time.millis(10))? } catch { _ => break }
+                waited += 10
+            },
+            _ => break,
+        }
+    }
+    ""
+}
+
+/// Waits for the one valid callback; bad requests get 400 and are ignored.
+/// Returns the code, or None when the user declined or `stop` fired.
+pub fn wait_callback(cfg: Config, move l: Listener, state: str, verifier: str, stop: std.sync.Channel<bool>, timeout_ms: u64, mut client: Client) -> bool
+    needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let outcome = try { accept_loop(cfg, l, state, verifier, stop, timeout_ms, mut client)? }
+    close(move l)
+    outcome?
+}
+
+pub fn close(move l: Listener) needs { std.sys.Net } {
+    let Listener { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn accept_loop(cfg: Config, l: Listener, state: str, verifier: str, stop: std.sync.Channel<bool>, timeout_ms: u64, mut client: Client) -> bool
+    needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let redirect = "http://127.0.0.1:${l.port}/callback"
+    let waited = 0u64
+    while waited < timeout_ms {
+        if core.engine.stop_requested(stop) { return false }
+        let conn = try {
+            std.sys.Net.accept_nonblocking(l.fd)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                try { std.tasks.sleep(std.time.millis(20))? } catch { _ => return false }
+                waited += 20
+                continue
+            },
+            _ => fail err("Sign-in listener failed."),
+        }
+        let head = read_head(conn)
+        match check_callback(head, l.port, state) {
+            .Invalid => {
+                reply(conn, "400 Bad Request", "Invalid callback.")
+                std.sys.Net.close_quiet(move conn)
+            }
+            .Cancelled => {
+                reply(conn, "200 OK", "Connection cancelled. You can close this tab.")
+                std.sys.Net.close_quiet(move conn)
+                return false
+            }
+            .Code { code } => {
+                try {
+                    sign_in(mut client, exchange(cfg, code, verifier, redirect, stop)?, stop)?
+                } catch {
+                    e => {
+                        reply(conn, "502 Bad Gateway", "Connection failed. Try again from Desktop.")
+                        std.sys.Net.close_quiet(move conn)
+                        fail e
+                    },
+                }
+                reply(conn, "200 OK", "Connection approved. You can close this tab.")
+                std.sys.Net.close_quiet(move conn)
+                return true
+            }
+        }
+    }
+    fail err("Login timed out")
+}
+
+/// Binds a port, opens the browser on the connect page and waits.
+pub fn login(mut client: Client, stop: std.sync.Channel<bool>) -> bool
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let verifier = random_token()?
+    let state = random_token()?
+    let l = listen()?
+    let redirect = "http://127.0.0.1:${l.port}/callback"
+    try {
+        open_url(client.opener, connect_url(client.cfg, redirect, state, verifier))?
+    } catch {
+        e => {
+            close(move l)
+            fail e
+        },
+    }
+    let cfg = copy(client.cfg)
+    wait_callback(cfg, move l, state, verifier, stop, LOGIN_TIMEOUT_MS, mut client)?
+}
+
+pub fn copy(c: Config) -> Config {
+    Config {
+        project: c.project.clone(), api_key: c.api_key.clone(), origin: c.origin.clone(), functions: c.functions.clone(),
+        identity: c.identity.clone(), securetoken: c.securetoken.clone(), firestore: c.firestore.clone(),
+        loopback_only: c.loopback_only, poll_ms: c.poll_ms, timeout_ms: c.timeout_ms,
+    }
+}
+
+pub fn open_url(opener: str, url: str) needs { std.sys.Process } fails { Error } {
+    try {
+        let cmd = std.sys.command(opener)
+        std.sys.arg(mut cmd, url)
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdin = .Null
+        opts.stdout = .Null
+        opts.stderr = .Null
+        // Not waited for: a browser started by the opener may stay open.
+        let child = std.sys.spawn_io(cmd, opts)?
+        match child.detach() {
+            .Ok { value: _ } => {}
+            .Err { error } => {
+                let std.sys.IoDetachError { child: left, error: _ } = move error
+                left.abort()
+            }
+        }
+    } catch {
+        _ => fail err("Could not open the browser."),
+    }
+}
+
+/// Only these web pages are ever opened from the account menu.
+pub fn page_url(cfg: Config, page: str) -> str fails { Error } {
+    for p in ["/dashboard", "/account", "/pricing", "/pricing?tab=payg"] {
+        if page == p { return "${cfg.origin}$page" }
+    }
+    fail err("Unknown Cloud page.")
+}
+
+fn call(cfg: Config, h: Http, stop: std.sync.Channel<bool>) -> std.json.Value needs { std.sys.Process } fails { Error } {
+    let r = send(cfg, h, stop)?
+    if r.status < 200 || r.status >= 300 { fail Error { message: "Cloud sign-in failed (${r.status}).", status: r.status } }
+    parse(r.body)?
+}
+
+pub fn exchange(cfg: Config, code: str, verifier: str, redirect: str, stop: std.sync.Channel<bool>) -> str
+    needs { std.sys.Process } fails { Error } {
+    let data = object(["code", "code_verifier", "redirect_uri", "platform"], [code.clone(), verifier.clone(), redirect.clone(), "linux"])
+    let v = call(cfg, Http { method: "POST", url: "${cfg.functions}/desktopExchange", content_type: "application/json", body: "{\"data\":$data}" }, stop)?
+    let token = string(at(v, "result"), "customToken")
+    if token.is_empty() { fail err("Invalid exchange response") }
+    token
+}
+
+/// JWT payload; only read for uid and the session id, never trusted locally.
+pub fn claims(token: str) -> std.json.Value fails { Error } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail err("Invalid Cloud token.") }
+    let b = parts[1].replace("-", "+").replace("_", "/")
+    while b.len() % 4 != 0 { b.push("=") }
+    let text = try {
+        std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(b).view_of(), std.enc.Base64.Standard)?)?
+    } catch {
+        _ => fail err("Invalid Cloud token."),
+    }
+    parse(text)?
+}
+
+fn tokens(mut s: Session, id: str, refresh_token: str, expires_in: str) fails { Error } {
+    if id.is_empty() || refresh_token.is_empty() { fail err("Invalid sign-in response.") }
+    let c = claims(id)?
+    let uid = string(c, "user_id")
+    if uid.is_empty() { uid = string(c, "sub") }
+    if uid.is_empty() || uid.contains("/") { fail err("Invalid Cloud token.") }
+    let device = string(c, "desktopSessionId")
+    s.uid = uid
+    s.device = if device.contains("/") { "" } else { device }
+    s.id_token = id.clone()
+    s.refresh_token = refresh_token.clone()
+    let secs = std.num.parse_u64(expires_in) catch { _ => 3600u64 }
+    // Refresh a minute early.
+    s.expires_ns = std.perf.now_ns() + (if secs > 60 { secs - 60 } else { 0u64 }) * 1_000_000_000
+}
+
+pub fn sign_in(mut client: Client, custom: str, stop: std.sync.Channel<bool>) needs { std.sys.Process } fails { Error } {
+    let cfg = copy(client.cfg)
+    let body = "{\"token\":${json_str(custom)},\"returnSecureToken\":true}"
+    let v = call(cfg, Http { method: "POST", url: "${cfg.identity}/v1/accounts:signInWithCustomToken?key=${cfg.api_key}", content_type: "application/json", body }, stop)?
+    let s = Session {}
+    tokens(mut s, string(v, "idToken"), string(v, "refreshToken"), string(v, "expiresIn"))?
+    // Profile is cosmetic: a failed lookup must not fail the sign-in.
+    try {
+        let p = call(cfg, Http { method: "POST", url: "${cfg.identity}/v1/accounts:lookup?key=${cfg.api_key}", content_type: "application/json", body: object(["idToken"], [s.id_token.clone()]) }, stop)?
+        let users = at(p, "users")
+        let u = try { users.at(0)?.clone() } catch { _ => std.json.Value.Null }
+        s.email = string(u, "email")
+        s.name = string(u, "displayName")
+        s.photo = string(u, "photoUrl")
+    } catch {
+        _ => {}
+    }
+    save(mut client, s)
+}
+
+/// A valid ID token, refreshing when needed. A rejected refresh token signs out.
+pub fn id_token(mut client: Client, stop: std.sync.Channel<bool>) -> str needs { std.sys.Process } fails { Error } {
+    let cfg = copy(client.cfg)
+    let s = match client.session {
+        .Some(s) => Session {
+            refresh_token: s.refresh_token.clone(), id_token: s.id_token.clone(), expires_ns: s.expires_ns, uid: s.uid.clone(),
+            email: s.email.clone(), name: s.name.clone(), photo: s.photo.clone(), device: s.device.clone(),
+        },
+        .None => fail err("Log in from the settings menu to use Upscayl Cloud."),
+    }
+    if !s.id_token.is_empty() && std.perf.now_ns() < s.expires_ns { return s.id_token.clone() }
+    let r = send(cfg, Http {
+        method: "POST", url: "${cfg.securetoken}/v1/token?key=${cfg.api_key}", content_type: "application/x-www-form-urlencoded",
+        body: "grant_type=refresh_token&refresh_token=${percent_encode(s.refresh_token)}",
+    }, stop)?
+    if r.status == 400 || r.status == 401 || r.status == 403 {
+        forget(mut client)
+        fail Error { message: "Your Cloud session ended. Log in again.", status: r.status }
+    }
+    if r.status != 200 { fail Error { message: "Could not refresh the Cloud session.", status: r.status } }
+    let v = parse(r.body)?
+    tokens(mut s, string(v, "id_token"), string(v, "refresh_token"), string(v, "expires_in"))?
+    let token = s.id_token.clone()
+    save(mut client, s)
+    token
+}
+
+fn keyring(client: Client, verb: str) -> std.sys.Command {
+    let cmd = std.sys.command(client.keyring)
+    std.sys.arg(mut cmd, verb)
+    if verb == "store" { std.sys.arg(mut cmd, "--label=Upscayl Cloud session") }
+    for a in ["application", "upscayl-blood", "project", client.cfg.project.clone()] { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// secret-tool reads the secret from stdin, so it never reaches argv.
+fn run_keyring(move cmd: std.sys.Command, input: str) -> (bool, str) needs { std.sys.Process } {
+    try {
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stderr = .Null
+        let child = std.sys.spawn_io(cmd, opts)?
+        // A tool that does not read stdin still has an exit status to report.
+        let _ = feed(mut child, input)
+        let out = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        while true {
+            chunk.clear()
+            // Long enough to answer a keyring unlock prompt.
+            let n = try {
+                child.read_stdout_within(mut chunk, 120_000_000_000)?
+            } catch {
+                e => {
+                    child.abort()
+                    fail e
+                },
+            }
+            if n == 0 { break }
+            out.push_bytes(chunk.view_of())
+        }
+        let ok = child.wait()? == std.sys.Exit.Code { code: 0u8 }
+        let text = try { out.to_str()? } catch { _ => "" }
+        (ok, text)
+    } catch {
+        _ => (false, ""),
+    }
+}
+
+fn save(mut client: Client, move s: Session) needs { std.sys.Process } {
+    let text = std.json.encode(Saved {
+        refresh_token: s.refresh_token.clone(), uid: s.uid.clone(), email: s.email.clone(), name: s.name.clone(), photo: s.photo.clone(),
+    })
+    let (ok, _) = run_keyring(keyring(client, "store"), text)
+    client.secure = ok
+    client.session = .Some(s)
+}
+
+/// Restores the stored session, if any. Its ID token is fetched on first use.
+pub fn restore(mut client: Client) needs { std.sys.Process } {
+    let (ok, text) = run_keyring(keyring(client, "lookup"), "")
+    if !ok { return }
+    try {
+        let v = std.json.decode<Saved>(text)?
+        client.session = .Some(Session {
+            refresh_token: v.refresh_token.clone(), uid: v.uid.clone(), email: v.email.clone(), name: v.name.clone(), photo: v.photo.clone(),
+        })
+    } catch {
+        _ => {}
+    }
+}
+
+/// Local sign-out only.
+pub fn forget(mut client: Client) needs { std.sys.Process } {
+    let _ = run_keyring(keyring(client, "clear"), "")
+    client.session = .None
+}

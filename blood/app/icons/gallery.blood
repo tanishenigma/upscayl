@@ -1,0 +1,94 @@
+/// Headless proof: renders every icon, the logo and the side rail to a PNG.
+/// usage: icons-gallery OUT.png
+namespace upscayl.icons.gallery
+
+struct State {}
+enum Msg { Nothing }
+
+priv const W: f32 = 1200.0
+priv const COLS: u64 = 10
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move cmds }
+
+priv fn rgb(h: u32, a: f32) -> ui.Color { ui.Color.from_rgb(h, a) }
+
+priv fn rail(mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(0x27272au32, 0.8)), border: .Some(rgb(0xffffffu32, 0.09)), border_w: 1.0, radius: 27.0 })
+    let on_style = v.style(ui.Style { bg: .Some(rgb(0x52525bu32, 1.0)), radius: 20.0 })
+    let off = v.style(ui.Style { bg: .Some(rgb(0xffffffu32, 0.04)), radius: 20.0 })
+    let bright = rgb(0xfafafau32, 1.0)
+    let dim = rgb(0x9f9fa9u32, 1.0)
+    v.col("rail", ui.Box { w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 430.0 }, gap: 8.0, pad: ui.Insets.all(7.0), style: panel, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.col("top", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }) { mut v =>
+            upscayl.icons.logo(mut v, "logo", 44.0)
+            upscayl.icons.button(mut v, "home", .Home, 20.0, bright, .Fill, .Fixed { pt: 46.0 }, on_style, .Nothing)
+            upscayl.icons.button(mut v, "bg", .Eraser, 20.0, dim, .Fill, .Fixed { pt: 46.0 }, off, .Nothing)
+            upscayl.icons.button(mut v, "history", .History, 20.0, dim, .Fill, .Fixed { pt: 46.0 }, off, .Nothing)
+        }
+        v.col("bottom", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }) { mut v =>
+            upscayl.icons.button(mut v, "settings", .Settings, 20.0, dim, .Fill, .Fixed { pt: 46.0 }, off, .Nothing)
+            upscayl.icons.button(mut v, "account", .User, 20.0, dim, .Fill, .Fixed { pt: 46.0 }, off, .Nothing)
+        }
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(0x18181bu32, 1.0)) })
+    let label = v.style(ui.Style { color: .Some(rgb(0x9f9fa9u32, 1.0)), font: ui.Font { size_pt: 10.0, align: ui.TextAlign.Center } })
+    let ink = rgb(0xfafafau32, 1.0)
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(12.0), style: root }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed { pt: 160.0 }, h: .Fill, gap: 16.0, align: ui.Align.Center }) { mut v =>
+            rail(mut v)
+            upscayl.icons.logo(mut v, "big", 160.0)
+            upscayl.icons.drop_face(mut v, "face", 96.0, ink)
+            upscayl.icons.spinner(mut v, "spin", 40.0, ink)
+        }
+        v.col("grid", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            let i: u64 = 0
+            let r: u64 = 0
+            while i < upscayl.icons.COUNT {
+                v.row("r${r}", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    for n in 0..COLS {
+                        let at = r * COLS + n
+                        if at < upscayl.icons.COUNT {
+                            let icon = upscayl.icons.all(at)
+                            v.col("c${n}", ui.Box { w: .Fixed { pt: 96.0 }, gap: 3.0, align: ui.Align.Center }) { mut v =>
+                                upscayl.icons.view(mut v, "i", icon, 36.0, ink)
+                                v.text_box("t", upscayl.icons.name(icon), .Fill, .Hug, label)
+                            }
+                        }
+                    }
+                }
+                r += 1
+                i += COLS
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: icons-gallery OUT.png")
+            2u8
+        } else {
+            provide { ui.WindowHost } { shot(args[0]) }
+        }
+    }
+}
+
+priv fn shot(out: str) -> u8 needs { std.sys.Stdio, ui.WindowHost } {
+    let h: f32 = 880.0
+    let sh = ui.Window.open(W, h, "icons", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return 3 }
+    let s = State {}
+    let w = ui.Scene.open<Msg>(1024, W, h)
+    w.input_with(mut s, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, on)
+    let k = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, k, false)
+    let ok = sh.screenshot(out)
+    std.sys.Stdio.eprintln("screenshot $out: $ok")
+    sh.close()
+    if ok { 0u8 } else { 4u8 }
+}

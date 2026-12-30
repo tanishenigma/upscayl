@@ -1,0 +1,73 @@
+/// Background worker: the only code here that does I/O. Fork it next to the
+/// app's other workers.
+namespace upscayl.cloud
+
+fn emit(replies: std.sync.Channel<Reply>, move r: Reply) { let _ = replies.try_send(move r) }
+
+fn session(client: core.cloud.Client, replies: std.sync.Channel<Reply>) {
+    let email = match client.session {
+        .Some(v) => v.email.clone(),
+        .None => "",
+    }
+    emit(replies, .Session { signed_in: client.session.is_some(), email, secure: client.secure })
+}
+
+fn refresh(mut client: core.cloud.Client, replies: std.sync.Channel<Reply>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Process } fails { core.cloud.Error } {
+    if core.cloud.check_session(mut client, stop) {
+        emit(replies, .Account { account: core.cloud.account(mut client, stop)? })
+    }
+    session(client, replies)
+}
+
+pub fn handle(mut client: core.cloud.Client, move request: Request, replies: std.sync.Channel<Reply>,
+    progress: std.sync.Channel<str>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    // A stop meant for the previous request must not cancel this one.
+    while stop.try_recv() is .Ok(_) {}
+    try {
+        match move request {
+            .Restore => {
+                core.cloud.restore(mut client)
+                session(client, replies)
+                if client.session.is_some() { refresh(mut client, replies, stop)? }
+            }
+            .Login => {
+                if core.cloud.login(mut client, stop)? { refresh(mut client, replies, stop)? }
+            }
+            .Logout => {
+                core.cloud.logout(mut client, stop)
+                session(client, replies)
+            }
+            .Refresh => refresh(mut client, replies, stop)?,
+            .Upload { job } => {
+                emit(replies, .Uploaded { done: core.cloud.upscale(mut client, job, progress, stop)? })
+                refresh(mut client, replies, stop)?
+            }
+            .History { cursor } => {
+                let first = cursor.is_none()
+                emit(replies, .History { page: core.cloud.history(mut client, cursor, stop)?, first })
+            }
+            .Download { task, index, dir } =>
+                emit(replies, .Saved { path: core.cloud.download_item(mut client, task, index, dir, stop)? }),
+            .Open { page } => core.cloud.open_url(client.opener, core.cloud.page_url(client.cfg, page)?)?,
+        }
+    } catch {
+        core.cloud.Error { message, .. } => {
+            emit(replies, .Failed { message: message.clone() })
+            // A rejected refresh token signs out underneath us.
+            session(client, replies)
+        },
+    }
+    emit(replies, .Idle)
+}
+
+pub fn worker(move client: core.cloud.Client, requests: std.sync.Channel<Request>, replies: std.sync.Channel<Reply>,
+    progress: std.sync.Channel<str>, stop: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let c = client
+    while true {
+        let request = try { requests.recv()? } catch { _ => break }
+        handle(mut c, move request, replies, progress, stop)
+    }
+}

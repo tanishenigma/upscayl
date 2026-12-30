@@ -1,0 +1,303 @@
+/// Firestore over REST: profile (credits, plan), the desktop session document
+/// and cloud history. Upstream listens; here the app polls.
+namespace core.cloud
+
+fn documents(cfg: Config) -> str { "${cfg.firestore}/v1/projects/${cfg.project}/databases/(default)/documents" }
+
+fn value_str(fields: std.json.Value, key: str) -> str {
+    let v = at(fields, key)
+    let s = string(v, "stringValue")
+    if !s.is_empty() { return s }
+    let n = string(v, "integerValue")
+    if !n.is_empty() { return n }
+    if at(v, "doubleValue").is_number() { return at(v, "doubleValue").encode() }
+    string(v, "timestampValue")
+}
+
+fn value_num(fields: std.json.Value, key: str) -> f64 {
+    std.num.parse_f64(value_str(fields, key)) catch { _ => 0.0 }
+}
+
+fn value_bool(fields: std.json.Value, key: str) -> bool { at(at(fields, key), "booleanValue").as_bool() ?? false }
+
+fn value_map(fields: std.json.Value, key: str) -> std.json.Value { at(at(at(fields, key), "mapValue"), "fields") }
+
+fn has(fields: std.json.Value, key: str) -> bool { !at(fields, key).is_null() && at(at(fields, key), "nullValue").is_null() && !at(fields, key).encode().contains("nullValue") }
+
+/// None when the document does not exist.
+fn document(mut client: Client, path: str, stop: std.sync.Channel<bool>) -> Option<std.json.Value>
+    needs { std.sys.Process } fails { Error } {
+    let token = id_token(mut client, stop)?
+    let r = send(client.cfg, Http { url: "${documents(client.cfg)}/$path", token }, stop)?
+    if r.status == 404 { return .None }
+    if r.status != 200 { fail Error { message: "Could not read Cloud data (${r.status}).", status: r.status } }
+    .Some(at(parse(r.body)?, "fields").clone())
+}
+
+fn uid(client: Client) -> str fails { Error } {
+    match client.session {
+        .Some(s) => s.uid.clone(),
+        .None => fail err("Sign in first."),
+    }
+}
+
+fn device(client: Client) -> str {
+    match client.session {
+        .Some(s) => s.device.clone(),
+        .None => "",
+    }
+}
+
+pub enum PlanAction { Upgrade, Fix, Manage }
+
+pub struct Account {
+    credits: Option<f64> = Option.None,
+    plan_status: str = "",
+    action: PlanAction = PlanAction.Upgrade,
+    pricing: Pricing = Pricing {},
+}
+
+/// watchDesktopCredits, from the profile's `fields`.
+pub fn account_of(p: std.json.Value) -> Account {
+    let status = ""
+    for key in ["payment", "payment_ls", "payment_polar", "payment_dodo"] {
+        status = value_str(value_map(p, key), "subscriptionStatus")
+        if !status.is_empty() { break }
+    }
+    status = std.text.ascii_lower_str(status)
+    let old_key = if has(p, "payment_ls") { "payment_ls" } else { "payment_ls_old" }
+    let old = value_str(value_map(p, old_key), "subscriptionStatus")
+    let needs_fix = value_bool(p, "cancelledByLS") && !has(p, "payment_dodo") && (old == "expired" || old == "cancelled")
+    let can_upgrade = !value_bool(p, "subscribed") || (has(p, "payment_ls") && !has(p, "payment_dodo"))
+        || (value_num(p, "credits") < 1.0 && (status == "cancelled" || status == "canceled"))
+    let pricing = pricing_of(Profile {
+        subscribed: value_bool(p, "subscribed"),
+        extra_credits: value_num(p, "extraCredits"),
+        on_trial: value_bool(p, "isOnTrial"),
+        had_extra_update: has(p, "lastExtraCreditsUpdate"),
+        business: value_bool(p, "isBusinessAccount"),
+        max_override: value_num(p, "maxOutputResolutionOverride"),
+    })
+    Account {
+        credits: .Some(value_num(p, "credits") + value_num(p, "extraCredits")),
+        plan_status: if value_bool(p, "isOnTrial") { "on trial" } else { status },
+        action: if needs_fix { PlanAction.Fix } else if can_upgrade { PlanAction.Upgrade } else { PlanAction.Manage },
+        pricing,
+    }
+}
+
+pub fn account(mut client: Client, stop: std.sync.Channel<bool>) -> Account needs { std.sys.Process } fails { Error } {
+    let id = uid(client)?
+    match document(mut client, "users/$id", stop)? {
+        .Some(p) => account_of(p),
+        .None => Account {},
+    }
+}
+
+/// Signs out when the server revoked or deleted this desktop session.
+/// Read errors leave the session alone.
+pub fn check_session(mut client: Client, stop: std.sync.Channel<bool>) -> bool needs { std.sys.Process } {
+    let id = device(client)
+    if id.is_empty() { return client.session.is_some() }
+    let revoked = try {
+        match document(mut client, "desktopSessions/$id", stop)? {
+            .Some(f) => value_str(f, "status") == "revoked",
+            .None => true,
+        }
+    } catch {
+        _ => false,
+    }
+    if revoked { forget(mut client) }
+    client.session.is_some()
+}
+
+/// Revocation is capped at 3 s; local sign-out works offline.
+pub fn logout(mut client: Client, stop: std.sync.Channel<bool>) needs { std.sys.Process } {
+    let id = device(client)
+    if !id.is_empty() {
+        try {
+            let token = id_token(mut client, stop)?
+            let cfg = copy(client.cfg)
+            if cfg.timeout_ms > 3000 { cfg.timeout_ms = 3000 }
+            let _ = send(cfg, Http {
+                method: "PATCH", url: "${documents(cfg)}/desktopSessions/$id?updateMask.fieldPaths=status&currentDocument.exists=true",
+                token, content_type: "application/json", body: "{\"fields\":{\"status\":{\"stringValue\":\"revoked\"}}}",
+            }, stop)?
+        } catch {
+            _ => {}
+        }
+    }
+    forget(mut client)
+}
+
+pub const PAGE_SIZE: u64 = 12
+
+pub struct Cursor {
+    created: str,
+    name: str,
+}
+
+pub struct Item {
+    task: str,
+    index: u64,
+    name: str,
+    model: str,
+    scale: str,
+    /// RFC 3339.
+    created: str,
+    /// "Completed", "Failed" or "Processing".
+    status: str,
+    thumbnail: str = "",
+    result: str = "",
+}
+
+pub struct Page {
+    items: Vec<Item> = Vec.new(),
+    next: Option<Cursor> = Option.None,
+}
+
+fn filter(field: str, op: str, value: str) -> str {
+    "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"$field\"},\"op\":\"$op\",\"value\":$value}}"
+}
+
+pub fn history_query(cursor: Option<Cursor>) -> str {
+    let filters = [
+        filter("expired", "EQUAL", "{\"booleanValue\":false}"),
+        filter("isUrl", "EQUAL", "{\"booleanValue\":false}"),
+        filter("status", "IN", "{\"arrayValue\":{\"values\":[{\"stringValue\":\"PROCESSING\"},{\"stringValue\":\"PROCESSED\"},{\"stringValue\":\"PROCESS_FAILED\"}]}}"),
+    ]
+    let start = match cursor {
+        .Some(c) => ",\"startAt\":{\"values\":[{\"timestampValue\":${json_str(c.created)}},{\"referenceValue\":${json_str(c.name)}}],\"before\":false}",
+        .None => "",
+    }
+    "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"tasks\"}],\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[${filters[0]},${filters[1]},${filters[2]}]}},\"orderBy\":[{\"field\":{\"fieldPath\":\"createdAt\"},\"direction\":\"DESCENDING\"},{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"DESCENDING\"}]$start,\"limit\":${PAGE_SIZE + 1}}}"
+}
+
+fn https_only(cfg: Config, url: str) -> str { if allowed(cfg, url) { url.clone() } else { "" } }
+
+fn files_of(fields: std.json.Value) -> Vec<std.json.Value> {
+    let list = at(at(at(fields, "files"), "arrayValue"), "values")
+    let out: Vec<std.json.Value> = Vec.new()
+    let i = 0u64
+    while i < list.len() {
+        let v = try { list.at(i)?.clone() } catch { _ => std.json.Value.Null }
+        out.push(at(at(v, "mapValue"), "fields").clone())
+        i += 1
+    }
+    out
+}
+
+fn items_of(cfg: Config, doc_name: str, f: std.json.Value, mut out: Vec<Item>) {
+    let parts = doc_name.split("/")
+    let id = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
+    let status = value_str(f, "status")
+    let done = status == "PROCESSED"
+    let files = files_of(f)
+    if files.len() == 0 { files.push(std.json.Value.Null) }
+    let index = 0u64
+    for file in files {
+        let name = value_str(file, "originalFileName")
+        if name.is_empty() { name = value_str(file, "fileName") }
+        if name.is_empty() { name = id.clone() }
+        out.push(Item {
+            task: id.clone(), index, name, model: value_str(f, "model"), scale: value_str(f, "scale"),
+            created: value_str(f, "createdAt"),
+            status: if done { "Completed" } else if status == "PROCESS_FAILED" { "Failed" } else { "Processing" },
+            thumbnail: if done { https_only(cfg, value_str(file, "thumbnailLink")) } else { "" },
+            result: if done { https_only(cfg, value_str(file, "downloadLink")) } else { "" },
+        })
+        index += 1
+    }
+}
+
+pub fn history(mut client: Client, cursor: Option<Cursor>, stop: std.sync.Channel<bool>) -> Page
+    needs { std.sys.Process } fails { Error } {
+    let id = uid(client)?
+    let token = id_token(mut client, stop)?
+    let r = send(client.cfg, Http {
+        method: "POST", url: "${documents(client.cfg)}/users/$id:runQuery", token,
+        content_type: "application/json", body: history_query(cursor),
+    }, stop)?
+    if r.status != 200 { fail Error { message: "Could not load Cloud history (${r.status}).", status: r.status } }
+    let rows = parse(r.body)?
+    let docs: Vec<std.json.Value> = Vec.new()
+    let i = 0u64
+    while i < rows.len() {
+        let row = try { rows.at(i)?.clone() } catch { _ => std.json.Value.Null }
+        // A query with no match returns a row holding only readTime.
+        let d = at(row, "document")
+        if !d.is_null() { docs.push(d.clone()) }
+        i += 1
+    }
+    let page = Page {}
+    let n = 0u64
+    for d in docs {
+        if n == PAGE_SIZE { break }
+        items_of(client.cfg, string(d, "name"), at(d, "fields"), mut page.items)
+        n += 1
+    }
+    if docs.len() > PAGE_SIZE {
+        let last = docs[PAGE_SIZE - 1].clone()
+        page.next = .Some(Cursor { created: value_str(at(last, "fields"), "createdAt"), name: string(last, "name") })
+    }
+    page
+}
+
+/// Saves one history result into `dir` (there is no save dialog yet) without
+/// replacing anything. Returns the path.
+pub fn download_item(mut client: Client, task: str, index: u64, dir: str, stop: std.sync.Channel<bool>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error } {
+    if task.is_empty() || task.contains("/") || task.contains("?") || task.contains("#") { fail err("Invalid Cloud task.") }
+    let id = uid(client)?
+    let f = match document(mut client, "users/$id/tasks/$task", stop)? {
+        .Some(f) => f,
+        .None => fail err("Cloud result unavailable."),
+    }
+    let files = files_of(f)
+    if value_str(f, "status") != "PROCESSED" || index >= files.len() { fail err("Cloud result unavailable.") }
+    let file = files[index].clone()
+    let link = value_str(file, "downloadLink")
+    if link.is_empty() { fail err("Cloud result unavailable.") }
+    let ext = std.text.ascii_lower_str(last_segment(before(link, "?"), "."))
+    if !(ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp") { fail err("Invalid Cloud image format.") }
+    let name = value_str(file, "originalFileName")
+    if name.is_empty() { name = value_str(file, "fileName") }
+    let stem = safe_stem(name)
+    let out = "$dir/${stem}_upscayl_cloud.$ext"
+    let n = 1u64
+    while exists(out) {
+        n += 1
+        out = "$dir/${stem}_upscayl_cloud_$n.$ext"
+    }
+    download(client.cfg, link, out, false, stop)?
+    out
+}
+
+fn before(s: str, sep: str) -> str {
+    let p = s.split(sep)
+    if p.len() > 0 { p[0].clone() } else { "" }
+}
+
+fn last_segment(s: str, sep: str) -> str {
+    let p = s.split(sep)
+    if p.len() > 0 { p[p.len() - 1].clone() } else { "" }
+}
+
+/// Server-provided names never leave the chosen folder.
+pub fn safe_stem(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() > 1 {
+        let _ = parts.pop() catch { _ => "" }
+    }
+    let stem = std.text.join(parts, ".")
+    let out = ""
+    let n = 0u64
+    for c in stem.chars() {
+        if n == 60 { break }
+        let u: u32 = c
+        let plain = u >= 128 || (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 32 || u == 45 || u == 95
+        if plain { out.push_char(c) } else { out.push("_") }
+        n += 1
+    }
+    if out.is_empty() { "image" } else { out }
+}

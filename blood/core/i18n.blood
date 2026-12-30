@@ -14,6 +14,8 @@ pub fn locale_file(code: str) -> str {
 
 pub struct Translator { table: Map<str, str> }
 
+pub fn english() -> Translator { Translator { table: Map.new<str, str>() } }
+
 /// An unreadable or invalid file leaves English.
 pub fn load(locales_dir: str, code: str) -> Translator needs { std.sys.Fs } {
     let table = try {

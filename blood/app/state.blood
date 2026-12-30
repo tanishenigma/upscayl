@@ -2,29 +2,74 @@
 /// by the loop in main.blood.
 namespace upscayl
 
-@derive(Copy, Eq) pub enum Msg {
-    ToggleSourceMenu,
+@derive(Eq) pub enum Msg {
     PickImage,
+    PickBatch,
+    PickOutput,
+    PickModels,
+    PickHistory,
     ToggleModels,
-    Model(u64),
+    DraftModel(str),
+    ConfirmModel,
+    Search(str),
+    Filter(u64),
+    Zoom,
+    PreviewSplit(f32),
     Scale(u64),
     Format(u64),
     ToggleDouble,
-    PickOutput,
     Action,
     Split(f32),
     Reset,
     Dismiss,
     NotPorted,
+    Swallow,
+    ToggleSettings,
+    Category(u64),
+    ToggleLanguages,
+    Language(str),
+    Theme(str),
+    Toggle(Flag),
+    GpuId(str),
+    TileSize(str),
+    ScaleText(str),
+    WidthText(str),
+    Compression(f32),
+    KeepModel(f32),
+    KeepFormat,
+    ChangeToJpg,
+    ResetAll,
+    CopyLogs,
+    Open(str),
+    Select(u64),
+    Page(u64),
+    OpenOutput,
+}
+
+@derive(Copy, Eq) pub enum Flag {
+    Expanded,
+    ReduceAnimations,
+    Tta,
+    CustomWidth,
+    Metadata,
+    RememberOutput,
+    Overwrite,
+    Notifications,
 }
 
 pub enum Effect {
     PickImage,
+    PickBatch,
     PickFolder,
+    PickModels,
+    PickHistory,
     Load { path: str },
     Start,
     Stop,
     Save,
+    Language,
+    Copy,
+    Open { target: str },
 }
 
 pub struct Picture {
@@ -36,10 +81,35 @@ pub struct Picture {
     bytes: u64 = 0,
 }
 
+/// A secondary picture (thumbnail or preview), loaded because the view wants it.
+@derive(Copy) pub struct Art {
+    id: ui.ImageId,
+    w: u64,
+    h: u64,
+}
+
+pub struct Batch {
+    folder: str,
+    files: Vec<str>,
+    /// Matching result for each file, "" when there is none.
+    outputs: Vec<str> = Vec.new(),
+    /// Result folder of the last finished run.
+    out_folder: str = "",
+    /// Files the engine reported as done.
+    ok: u64 = 0,
+    selected: u64 = 0,
+    page: u64 = 0,
+}
+
+pub const PAGE: u64 = 5
+
 pub struct State {
     settings: core.settings.Settings,
+    tr: core.i18n.Translator = core.i18n.english(),
     image: Option<Picture> = Option.None,
     result: Option<Picture> = Option.None,
+    batch: Option<Batch> = Option.None,
+    art: Map<str, Art> = Map.new(),
     output_dir: str = "",
     loading: bool = false,
     running: bool = false,
@@ -48,8 +118,28 @@ pub struct State {
     status: str = "",
     pass: u64 = 0,
     split: f32 = 0.5,
-    models_open: bool = false,
     toast: str = "",
+    /// Repository root, for the bundled preview images.
+    root: str = ".",
+    /// Ids found in the custom models folder.
+    custom: Vec<str> = Vec.new(),
+    models_open: bool = false,
+    draft: str = "",
+    search: str = "",
+    filter: u64 = 0,
+    zoom: bool = false,
+    preview_split: f32 = 0.5,
+    settings_open: bool = false,
+    category: u64 = 0,
+    languages_open: bool = false,
+    confirm_metadata: bool = false,
+    /// Raw text of the numeric inputs.
+    tile_text: str = "",
+    scale_text: str = "",
+    width_text: str = "",
+    logs: Vec<str> = Vec.new(),
+    copied: bool = false,
+    system: Vec<str> = Vec.new(),
     /// Bumped whenever the input changes, so late decodes are dropped.
     generation: u64 = 0,
     effects: std.VecDeque<Effect> = std.VecDeque.new(),
@@ -57,16 +147,56 @@ pub struct State {
 
 pub const FORMATS: [str; 3] = ["png", "jpg", "webp"]
 pub const SCALES: [str; 5] = ["1", "2", "4", "8", "16"]
+pub const CATEGORIES: [str; 6] = ["Appearance", "AI Models", "Image Settings", "System", "Logs", "Help"]
+pub const DOCS: str = "https://docs.upscayl.org"
+pub const DONATE: str = "https://buymeacoffee.com/fossisthefuture"
 
-/// The built-in ncnn models. Imagine needs sd.cpp, which is not ported.
-pub fn models() -> Vec<core.models.Model> {
-    let v: Vec<core.models.Model> = Vec.new()
+/// Fills the input drafts from the stored settings.
+pub fn sync_drafts(mut s: State) {
+    s.tile_text = match s.settings.tileSize {
+        .Some(t) => "$t",
+        .None => "",
+    }
+    s.scale_text = s.settings.scale.clone()
+    s.width_text = if s.settings.customWidth > 0 { "${s.settings.customWidth}" } else { "" }
+}
+
+pub struct Choice {
+    id: str,
+    name: str,
+    description: str,
+    custom: bool,
+}
+
+/// Built-in ncnn models (Imagine needs sd.cpp, not ported) then the imported ones.
+pub fn models(custom: Vec<str>) -> Vec<Choice> {
+    let v: Vec<Choice> = Vec.new()
     for m in core.models.built_in() {
         if !core.models.is_sd_cpp(m.id) {
-            v.push(core.models.Model { id: m.id.clone(), name: m.name.clone(), description: m.description.clone() })
+            v.push(Choice { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), custom: false })
+        }
+    }
+    for id in custom {
+        if !core.models.is_built_in(id) {
+            v.push(Choice { id: id.clone(), name: id.clone(), description: core.models.IMPORTED_DESCRIPTION.clone(), custom: true })
         }
     }
     v
+}
+
+/// The picker's list: filter (0 all, 1 built-in, 2 custom) and search.
+pub fn visible_models(s: State) -> Vec<Choice> {
+    let q = std.text.ascii_lower_str(s.search)
+    let out: Vec<Choice> = Vec.new()
+    for m in models(s.custom) {
+        if s.filter == 1 && m.custom { continue }
+        if s.filter == 2 && !m.custom { continue }
+        let name = s.t(m.name)
+        let description = s.t(m.description)
+        if !q.is_empty() && !std.text.ascii_lower_str(name).contains(q) && !std.text.ascii_lower_str(description).contains(q) { continue }
+        out.push(Choice { id: m.id.clone(), name, description, custom: m.custom })
+    }
+    out
 }
 
 pub fn model_name(id: str) -> str {
@@ -74,6 +204,13 @@ pub fn model_name(id: str) -> str {
         if m.id == id { return m.name.clone() }
     }
     id.clone()
+}
+
+pub fn model_description(id: str) -> str {
+    for m in core.models.built_in() {
+        if m.id == id { return m.description.clone() }
+    }
+    core.models.IMPORTED_DESCRIPTION.clone()
 }
 
 pub fn valid_image(path: str) -> bool {
@@ -99,6 +236,8 @@ fn tenths(n: u64, unit: u64) -> str {
     if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
 }
 
+fn keep_output(s: State) -> bool { s.settings.rememberOutputFolder && !s.output_dir.is_empty() }
+
 /// A new image was chosen or dropped.
 pub fn open_image(mut s: State, path: str) {
     if s.running {
@@ -106,44 +245,118 @@ pub fn open_image(mut s: State, path: str) {
         return
     }
     if !valid_image(path) {
-        s.toast = "Invalid Image: please select a PNG, JPG, JPEG or WEBP file"
+        s.toast = "Invalid Image"
         return
     }
     s.generation = s.generation + 1
+    s.batch = Option.None
     s.image = .Some(Picture { path: path.clone() })
     s.result = Option.None
     s.loading = true
     s.toast = ""
-    if !s.settings.rememberOutputFolder || s.output_dir.is_empty() {
-        s.output_dir = core.paths.directory(path)
-    }
+    if !keep_output(s) { s.output_dir = core.paths.directory(path) }
     s.settings.lastImagePath = path.clone()
     s.effects.push_back(.Load { path: path.clone() })
     s.effects.push_back(.Save)
 }
 
+/// Batch mode: `files` are the folder's images. Double upscayl is turned off.
+pub fn open_folder(mut s: State, folder: str, move files: Vec<str>) {
+    if s.running {
+        s.toast = "Stop the current upscayl first"
+        return
+    }
+    if files.is_empty() {
+        s.toast = "Make sure that the folder doesn't contain anything except PNG, JPG, JPEG & WEBP images."
+        return
+    }
+    s.generation = s.generation + 1
+    s.image = Option.None
+    s.result = Option.None
+    s.loading = false
+    s.toast = ""
+    s.settings.doubleUpscayl = false
+    if !keep_output(s) { s.output_dir = folder.clone() }
+    s.settings.lastSavedBatchUpscaylFolderPath = folder.clone()
+    let batch = Batch { folder: folder.clone(), files: move files }
+    for _ in 0..batch.files.len() { batch.outputs.push("") }
+    s.batch = .Some(move batch)
+    s.effects.push_back(.Save)
+}
+
+/// Pairs the finished folder's files with the inputs by stem.
+pub fn batch_done(mut s: State, out_folder: str, outputs: Vec<str>) {
+    let .Some(b) = move s.batch else {
+        s.batch = Option.None
+        return
+    }
+    let batch = move b
+    let matched: Vec<str> = Vec.new()
+    for file in batch.files {
+        let stem = core.paths.strip_extension(core.paths.file_name(file))
+        let found = ""
+        for o in outputs {
+            if core.paths.strip_extension(core.paths.file_name(o)) == stem { found = o.clone() }
+        }
+        matched.push(found)
+    }
+    batch.outputs = move matched
+    batch.out_folder = out_folder.clone()
+    s.batch = .Some(move batch)
+    s.status = "All done!"
+}
+
 pub fn update(mut s: State, msg: Msg) {
     match msg {
-        .ToggleSourceMenu => {
-            if !s.running { s.effects.push_back(.PickImage) }
-        }
         .PickImage => {
             if !s.running { s.effects.push_back(.PickImage) }
         }
-        .ToggleModels => {
-            if !s.running { s.models_open = !s.models_open }
+        .PickBatch => {
+            if !s.running { s.effects.push_back(.PickBatch) }
         }
-        .Model(i) => {
-            let all = models()
-            if i < all.len() {
-                s.settings.selectedModelId = all[i].id.clone()
+        .PickOutput => {
+            if !s.running { s.effects.push_back(.PickFolder) }
+        }
+        .PickModels => s.effects.push_back(.PickModels),
+        .PickHistory => s.effects.push_back(.PickHistory),
+        .ToggleModels => {
+            if !s.running {
+                s.models_open = !s.models_open
+                s.draft = s.settings.selectedModelId.clone()
+                s.search = ""
+                s.filter = 0
+                s.zoom = false
+                s.preview_split = 0.5
+            }
+        }
+        .DraftModel(id) => {
+            s.draft = id.clone()
+            s.preview_split = 0.5
+        }
+        .ConfirmModel => {
+            if !s.draft.is_empty() {
+                s.settings.selectedModelId = s.draft.clone()
                 s.models_open = false
+                s.zoom = false
                 s.effects.push_back(.Save)
             }
         }
+        .Search(q) => s.search = q.clone(),
+        .Filter(i) => s.filter = i,
+        .Zoom => s.zoom = !s.zoom,
+        .PreviewSplit(r) => s.preview_split = r,
         .Scale(i) => {
             if !s.running && i < 5 {
                 s.settings.scale = SCALES[i].clone()
+                s.scale_text = SCALES[i].clone()
+                s.effects.push_back(.Save)
+            }
+        }
+        .ScaleText(text) => {
+            s.scale_text = text.clone()
+            let n = std.num.parse_u64(text) catch { _ => 0u64 }
+            if n >= 1 && n <= 16 {
+                s.settings.scale = "$n"
                 s.effects.push_back(.Save)
             }
         }
@@ -154,52 +367,218 @@ pub fn update(mut s: State, msg: Msg) {
             }
         }
         .ToggleDouble => {
-            if !s.running {
+            if !s.running && s.batch.is_none() {
                 s.settings.doubleUpscayl = !s.settings.doubleUpscayl
                 s.effects.push_back(.Save)
             }
         }
-        .PickOutput => {
-            if !s.running { s.effects.push_back(.PickFolder) }
-        }
-        .Action => {
-            if s.running {
-                if !s.stopping {
-                    s.stopping = true
-                    s.effects.push_back(.Stop)
-                }
-            } else if s.image.is_none() {
-                s.toast = "Please select an image to upscale"
-            } else if s.output_dir.is_empty() {
-                s.toast = "Please select an output folder first"
-            } else {
-                s.running = true
-                s.stopping = false
-                s.result = Option.None
-                s.percent = ""
-                s.status = "Starting..."
-                s.pass = 0
-                s.toast = ""
-                s.models_open = false
-                s.effects.push_back(.Start)
-            }
-        }
-        .Split(r) => s.split = r
+        .Action => action_pressed(mut s),
+        .Split(r) => s.split = r,
         .Reset => {
             if !s.running {
                 s.generation = s.generation + 1
                 s.image = Option.None
                 s.result = Option.None
+                s.batch = Option.None
                 s.loading = false
                 s.split = 0.5
             }
         }
-        .Dismiss => s.toast = ""
-        .NotPorted => s.toast = "Not ported to the Blood version yet"
+        .Dismiss => s.toast = "",
+        .NotPorted => s.toast = "Not ported to the Blood version yet",
+        .Swallow => {}
+        .ToggleSettings => {
+            s.settings_open = !s.settings_open
+            s.languages_open = false
+            s.confirm_metadata = false
+            sync_drafts(mut s)
+        }
+        .Category(i) => {
+            s.category = i
+            s.languages_open = false
+            s.copied = false
+        }
+        .ToggleLanguages => s.languages_open = !s.languages_open,
+        .Language(code) => {
+            s.settings.language = code.clone()
+            s.languages_open = false
+            s.effects.push_back(.Language)
+            s.effects.push_back(.Save)
+        }
+        .Theme(id) => {
+            s.settings.theme = id.clone()
+            s.settings.themeMode = if palette(id).light { "light" } else { "dark" }
+            s.effects.push_back(.Save)
+        }
+        .Toggle(flag) => toggle(mut s, flag),
+        .GpuId(text) => {
+            s.settings.gpuId = text.clone()
+            s.effects.push_back(.Save)
+        }
+        .TileSize(text) => {
+            s.tile_text = text.clone()
+            let n = std.num.parse_u64(text) catch { _ => 0u64 }
+            s.settings.tileSize = if n > 0 { Option<u64>.Some(n) } else { Option<u64>.None }
+            s.effects.push_back(.Save)
+        }
+        .WidthText(text) => {
+            s.width_text = text.clone()
+            s.settings.customWidth = std.num.parse_u64(text) catch { _ => 0u64 }
+            s.effects.push_back(.Save)
+        }
+        .Compression(r) => {
+            s.settings.compression = stepped(r, 100)
+            s.effects.push_back(.Save)
+        }
+        .KeepModel(r) => {
+            s.settings.keepModelMinutes = stepped(r, 25)
+            s.effects.push_back(.Save)
+        }
+        .KeepFormat => s.confirm_metadata = false,
+        .ChangeToJpg => {
+            s.confirm_metadata = false
+            s.settings.saveImageAs = "jpg"
+            s.effects.push_back(.Save)
+        }
+        .ResetAll => {
+            if !s.running {
+                s.settings = core.settings.Settings {}
+                s.custom = Vec.new()
+                sync_drafts(mut s)
+                s.effects.push_back(.Language)
+                s.effects.push_back(.Save)
+                s.toast = "Upscayl has been reset. Please restart the app."
+            }
+        }
+        .CopyLogs => {
+            if !s.logs.is_empty() {
+                s.copied = true
+                s.effects.push_back(.Copy)
+            }
+        }
+        .Open(target) => s.effects.push_back(.Open { target: target.clone() }),
+        .Select(i) => {
+            if s.batch is .Some(b) && i < b.files.len() {
+                let _ = i
+            }
+            select(mut s, i)
+        }
+        .Page(p) => page(mut s, p),
+        .OpenOutput => {
+            if s.batch is .Some(b) && !b.out_folder.is_empty() {
+                s.effects.push_back(.Open { target: b.out_folder.clone() })
+            }
+        }
     }
 }
 
-/// Applies one engine event. Returns the output file to preview, if it finished.
+fn stepped(ratio: f32, max: u64) -> u64 {
+    let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    std.f32.round(r * max.to_f32()).to_u64()
+}
+
+fn select(mut s: State, i: u64) {
+    let .Some(b) = move s.batch else {
+        s.batch = Option.None
+        return
+    }
+    let batch = move b
+    if i < batch.files.len() {
+        batch.selected = i
+        s.split = 0.5
+    }
+    s.batch = .Some(move batch)
+}
+
+fn page(mut s: State, p: u64) {
+    let .Some(b) = move s.batch else {
+        s.batch = Option.None
+        return
+    }
+    let batch = move b
+    if p * PAGE < batch.files.len() { batch.page = p }
+    s.batch = .Some(move batch)
+}
+
+fn toggle(mut s: State, flag: Flag) {
+    match flag {
+        .Expanded => s.settings.sidenavExpanded = !s.settings.sidenavExpanded,
+        .ReduceAnimations => {
+            let on = match s.settings.reduceAnimations {
+                .Some(v) => v,
+                .None => false,
+            }
+            s.settings.reduceAnimations = .Some(!on)
+        }
+        .Tta => s.settings.ttaMode = !s.settings.ttaMode,
+        .CustomWidth => s.settings.useCustomWidth = !s.settings.useCustomWidth,
+        .Metadata => {
+            s.settings.copyMetadata = !s.settings.copyMetadata
+            s.confirm_metadata = s.settings.copyMetadata && s.settings.saveImageAs != "jpg"
+        }
+        .RememberOutput => {
+            s.settings.rememberOutputFolder = !s.settings.rememberOutputFolder
+            s.settings.savedOutputPath = if s.settings.rememberOutputFolder && !s.output_dir.is_empty() {
+                Option<str>.Some(s.output_dir.clone())
+            } else {
+                Option<str>.None
+            }
+        }
+        .Overwrite => s.settings.overwrite = !s.settings.overwrite,
+        .Notifications => s.settings.turnOffNotifications = !s.settings.turnOffNotifications,
+    }
+    s.effects.push_back(.Save)
+}
+
+fn action_pressed(mut s: State) {
+    if s.running {
+        if !s.stopping {
+            s.stopping = true
+            s.effects.push_back(.Stop)
+        }
+    } else if s.image.is_none() && s.batch.is_none() {
+        s.toast = "Please select an image to upscale"
+    } else if s.output_dir.is_empty() {
+        s.toast = "Please select an output folder first"
+    } else {
+        s.running = true
+        s.stopping = false
+        s.result = Option.None
+        s.percent = ""
+        s.status = "Starting..."
+        s.pass = 0
+        s.toast = ""
+        s.models_open = false
+        clear_outputs(mut s)
+        s.effects.push_back(.Start)
+    }
+}
+
+fn clear_outputs(mut s: State) {
+    let .Some(b) = move s.batch else {
+        s.batch = Option.None
+        return
+    }
+    let batch = move b
+    let empty: Vec<str> = Vec.new()
+    for _ in 0..batch.files.len() { empty.push("") }
+    batch.outputs = move empty
+    batch.out_folder = ""
+    batch.ok = 0
+    s.batch = .Some(move batch)
+}
+
+fn count_success(mut s: State) {
+    let .Some(b) = move s.batch else {
+        s.batch = Option.None
+        return
+    }
+    let batch = move b
+    batch.ok = batch.ok + 1
+    s.batch = .Some(move batch)
+}
+
+/// Applies one engine event. Returns the output file (or batch folder) to show, if it finished.
 pub fn engine_event(mut s: State, move e: core.protocol.Event) -> Option<str> {
     match move e {
         .Progress { line } => {
@@ -212,7 +591,10 @@ pub fn engine_event(mut s: State, move e: core.protocol.Event) -> Option<str> {
                     }
                 }
                 .Converting => s.status = "Scaling and converting image..."
-                .Successful => s.status = "Upscayl Successful!"
+                .Successful => {
+                    s.status = "Upscayl Successful!"
+                    count_success(mut s)
+                }
                 .Other => {}
             }
         }
@@ -222,6 +604,7 @@ pub fn engine_event(mut s: State, move e: core.protocol.Event) -> Option<str> {
         .MetadataError { message } => s.toast = "Metadata not copied: $message"
         .Done { output } => return .Some(output.clone())
         .DoubleDone { output } => return .Some(output.clone())
+        .BatchDone { folder } => return .Some(folder.clone())
         _ => {}
     }
     Option.None
@@ -248,5 +631,50 @@ pub fn command(s: State, input: str) -> core.protocol.Command {
         tta: s.settings.ttaMode,
         copy_metadata: s.settings.copyMetadata,
     }
-    if s.settings.doubleUpscayl { .DoubleUpscale { request } } else { .Upscale { request } }
+    if s.batch.is_some() { .BatchUpscale { request } }
+    else if s.settings.doubleUpscayl { .DoubleUpscale { request } }
+    else { .Upscale { request } }
+}
+
+/// The bundled preview files of a built-in model (lib/model-selection.ts).
+pub fn preview_path(root: str, id: str, file: str) -> str {
+    "$root/renderer/public/model-comparison/$id/$file.webp"
+}
+
+pub const THUMB: u64 = 128
+pub const LARGE: u64 = 1600
+
+pub struct Want {
+    path: str,
+    side: u64,
+}
+
+pub fn art_key(path: str, side: u64) -> str { "$side|$path" }
+
+/// Every secondary picture the current screen shows.
+pub fn wanted(s: State) -> Vec<Want> {
+    let v: Vec<Want> = Vec.new()
+    if core.models.is_built_in(s.settings.selectedModelId) {
+        v.push(Want { path: preview_path(s.root, s.settings.selectedModelId, "thumbnail"), side: THUMB })
+    }
+    if s.models_open {
+        for m in visible_models(s) {
+            if !m.custom { v.push(Want { path: preview_path(s.root, m.id, "thumbnail"), side: THUMB }) }
+        }
+        if core.models.is_built_in(s.draft) {
+            v.push(Want { path: preview_path(s.root, s.draft, "before"), side: LARGE })
+            v.push(Want { path: preview_path(s.root, s.draft, "after"), side: LARGE })
+        }
+    }
+    if s.batch is .Some(b) {
+        let end = std.num.min((b.page + 1) * PAGE, b.files.len())
+        for i in b.page * PAGE..end {
+            v.push(Want { path: b.files[i].clone(), side: THUMB })
+        }
+        v.push(Want { path: b.files[b.selected].clone(), side: LARGE })
+        if !b.outputs[b.selected].is_empty() {
+            v.push(Want { path: b.outputs[b.selected].clone(), side: LARGE })
+        }
+    }
+    v
 }

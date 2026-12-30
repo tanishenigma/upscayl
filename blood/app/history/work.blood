@@ -1,0 +1,165 @@
+/// Effects: queries and deletes on the database (in the caller's loop) and
+/// image decoding on one worker, so only one decode runs at a time.
+namespace history_view
+
+pub struct Job { path: str, side: u32 }
+
+pub struct Decoded {
+    path: str,
+    side: u32,
+    thumb: history.Thumb,
+    ok: bool,
+}
+
+pub struct Links {
+    pub jobs: std.sync.Channel<Job>,
+    pub done: std.sync.Channel<Decoded>,
+}
+
+pub fn links() -> Links {
+    Links { jobs: std.sync.Channel<Job>.new(0), done: std.sync.Channel<Decoded>.new(0) }
+}
+
+/// Call after the worker has been joined.
+pub fn close_links(move l: Links) {
+    let Links { jobs, done } = move l
+    jobs.close_drain { move _ => {} }
+    done.close_drain { move _ => {} }
+}
+
+/// Fork once; returns when `jobs` is closed.
+pub fn decode_worker(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Decoded>) needs { std.sys.Fs } {
+    let cache = history.Cache {}
+    while true {
+        let job = try { jobs.recv()? } catch { _ => break }
+        let made = if job.side == history.THUMB {
+            history.thumbnail(mut cache, job.path)
+        } else {
+            try {
+                let data = std.sys.Fs.read(job.path)?
+                history.render(data.view_of(), job.side)
+            } catch {
+                _ => Option<history.Thumb>.None,
+            }
+        }
+        let ok = made.is_some()
+        let out = Decoded { path: job.path.clone(), side: job.side, thumb: made.unwrap_or(history.Thumb {}), ok }
+        let _ = done.try_send(move out)
+    }
+}
+
+fn query(mut s: Screen) needs { sql.Db } {
+    try {
+        let p = history.page(filter_of(s.tab), s.oldest, s.page, "")?
+        loaded(mut s, move p)
+    } catch {
+        e => {
+            s.loading = false
+            s.error = "$e"
+        },
+    }
+}
+
+fn query_batch(mut s: Screen) needs { sql.Db } {
+    let id = ""
+    let number = 0u64
+    if s.batch is .Some(b) {
+        id = b.id.clone()
+        number = b.page
+    }
+    if id.is_empty() { return }
+    try {
+        let p = history.page(.All, false, number, id)?
+        loaded_batch(mut s, move p)
+    } catch {
+        e => {
+            s.batch = Option.None
+            s.error = "$e"
+        },
+    }
+}
+
+/// Runs queued effects and takes finished decodes. Call every loop turn; true
+/// when the screen changed (invalidate the scene then).
+pub fn pump(mut sh: ui.Window, mut s: Screen, links: Links) -> bool
+    needs { sql.Db, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let changed = false
+    while true {
+        let next = s.effects.pop_front()
+        let .Some(effect) = move next else { break }
+        changed = true
+        match move effect {
+            .Query => {
+                if s.tab != CLOUD { query(mut s) } else { s.loading = false }
+            }
+            .QueryBatch => query_batch(mut s),
+            .DeleteOne { id } => try { history.delete_one(id)? } catch { e => std.sys.Stdio.eprintln("history delete: $e") },
+            .DeleteBatch { batch } => try { history.delete_batch(batch)? } catch { e => std.sys.Stdio.eprintln("history delete: $e") },
+            .Clear => try { history.clear()? } catch { e => std.sys.Stdio.eprintln("history clear: $e") },
+            .Decode { path, side } => {
+                let _ = links.jobs.try_send(Job { path: path.clone(), side })
+            }
+            .Launch { path } => try { history.xdg_open(path)? } catch { e => std.sys.Stdio.eprintln("open $path: $e") },
+        }
+    }
+    while true {
+        let next = links.done.try_recv()
+        match move next {
+            .Ok(d) => {
+                changed = true
+                take(mut sh, mut s, d)
+            },
+            .Err(_) => break,
+        }
+    }
+    if changed { collect(mut sh, mut s) }
+    changed
+}
+
+fn take(mut sh: ui.Window, mut s: Screen, d: Decoded) needs { ui.WindowHost } {
+    let .Some(i) = find_shot(s, d.path, d.side) else { return }
+    if s.shots[i].state != 0 { return }
+    let id = if d.ok { sh.upload_image(d.thumb.pixels.view_of(), d.thumb.w, d.thumb.h) } else { ui.ImageId.none() }
+    let shot = Shot {
+        path: d.path.clone(), side: d.side, state: if id.is_none() { 2u64 } else { 1u64 }, id,
+        w: d.thumb.w, h: d.thumb.h, full_w: d.thumb.full_w, full_h: d.thumb.full_h,
+    }
+    s.shots[i] = move shot
+}
+
+fn shown(s: Screen, shot: Shot) -> bool {
+    if shot.side != history.THUMB {
+        return s.viewer is .Some(v) && (v.original == shot.path || v.output == shot.path)
+    }
+    for e in s.items {
+        if e.output_path == shot.path { return true }
+    }
+    if s.batch is .Some(b) {
+        for e in b.items {
+            if e.output_path == shot.path { return true }
+        }
+    }
+    false
+}
+
+/// Releases textures that left the screen. While a query is pending the grid
+/// still lists the old rows, so theirs stay.
+fn collect(mut sh: ui.Window, mut s: Screen) needs { ui.WindowHost } {
+    let keep: Vec<Shot> = Vec.new()
+    for shot in s.shots {
+        if shown(s, shot) {
+            keep.push(Shot { path: shot.path.clone(), side: shot.side, state: shot.state, id: shot.id, w: shot.w, h: shot.h, full_w: shot.full_w, full_h: shot.full_h })
+        } else if !shot.id.is_none() {
+            sh.release_image(shot.id)
+        }
+    }
+    s.shots = move keep
+}
+
+/// Releases every texture, for when the screen is closed. `open` starts afresh.
+pub fn release(mut sh: ui.Window, mut s: Screen) needs { ui.WindowHost } {
+    for shot in s.shots {
+        if !shot.id.is_none() { sh.release_image(shot.id) }
+    }
+    s.shots = Vec.new()
+}
