@@ -14,14 +14,14 @@ pub fn draw<M>(s: State, mut v: ui.View<M>, wrap: (Msg) -> M) {
         color: .Some(rgb(0x9f9fa9u32, 1.0)), font: ui.Font { size_pt: 12.0, align: ui.TextAlign.Center },
     })
     let on = v.style(ui.Style {
-        bg: .Some(rgb(0x52525bu32, 1.0)), radius: 10.0,
+        bg: .Some(rgb(0x52525bu32, 1.0)), hover_bg: .Some(rgb(0x52525bu32, 0.8)), radius: 10.0,
         color: .Some(rgb(0xfafafau32, 1.0)), font: ui.Font { size_pt: 12.0, align: ui.TextAlign.Center },
     })
     v.scroll("cloud", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
         v.text("title", "Upscayl Cloud", ink)
         if !s.message.is_empty() { v.text("message", s.message, ink) }
         if !s.signed_in {
-            v.button_box("login", if s.busy { "Waiting for the browser..." } else { "Log In" }, .Fill, .Fixed { pt: 36.0 }, on, wrap(.Login))
+            v.button_box("login", if s.busy { "Waiting for the browser..." } else { "Log In" }, .Fill, .Fixed { pt: 30.0 }, on, wrap(.Login))
             if s.busy { v.button_box("cancel", "Cancel", .Fill, .Fixed { pt: 32.0 }, off, wrap(.StopWaiting)) }
         } else {
             v.text("who", s.email, ink)

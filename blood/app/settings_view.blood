@@ -9,14 +9,13 @@ pub fn settings_dialog(s: State, mut v: ui.View<Msg>, l: Look, vw: f32, vh: f32)
         v.row("head", ui.Box { w: .Fill, justify: ui.Justify.SpaceBetween, align: ui.Align.Center }) { mut v =>
             v.text("t", s.t("Settings"), title)
             let st = chip(mut v, l, false, 8.0, 14.0)
-            v.button_box("close", "×", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, st, .ToggleSettings)
+            upscayl.icons.button(mut v, "close", .X, 16.0, rgb(l.p.fg, 1.0), .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, st, .ToggleSettings)
         }
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             v.col("nav", ui.Box { w: .Fixed { pt: 170.0 }, h: .Fill, gap: 4.0 }) { mut v =>
                 for i in 0..6u64 {
-                    let st = chip(mut v, l, s.category == i, 9.0, 13.0)
                     v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
-                        v.button_box("c", s.t(CATEGORIES[i]), .Fill, .Fixed { pt: 34.0 }, st, .Category(i))
+                        icon_row(mut v, l, "c", category_icon(i), s.t(CATEGORIES[i]), s.category == i, 34.0, 9.0, .Category(i))
                     }
                 }
             }
@@ -31,6 +30,17 @@ pub fn settings_dialog(s: State, mut v: ui.View<Msg>, l: Look, vw: f32, vh: f32)
                 if s.category == 5 { help(s, mut v, l) }
             }
         }
+    }
+}
+
+fn category_icon(i: u64) -> upscayl.icons.Icon {
+    match i {
+        0 => .Palette,
+        1 => .Cpu,
+        2 => .ImageSettings,
+        3 => .MonitorCog,
+        4 => .FileText,
+        _ => .CircleQuestionMark,
     }
 }
 
@@ -193,7 +203,6 @@ fn ai_models(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
         let minutes = s.settings.keepModelMinutes
         v.text("v", if minutes == 0 { s.t("Instant unload") } else { s.tv("{minutes} min", "minutes", "$minutes") }, hint)
         slider(mut v, l, "s", minutes, 25, 260.0, |r| Msg.KeepModel(r))
-        v.text_box("n", "Upscayl Imagine is not ported yet; the value is stored.", .Fill, .Hug, hint)
     }
     setting(mut v, l, "custom", s.t("ADD CUSTOM MODELS"), s.t("You can add your own models easily. For more details:")) { mut v =>
         button(mut v, l, "link", s.t("Custom Models Repository"), 240.0, .Open(core.models.CUSTOM_MODELS_LINK.clone()))
@@ -238,7 +247,7 @@ fn image_settings(s: State, mut v: ui.View<Msg>, l: Look, w: f32) {
     setting(mut v, l, "history", s.t("HISTORY FOLDER"), s.t("Upscayl saves a copy of each original and result here for the History tab.")) { mut v =>
         if s.settings.historyFolder is .Some(path) { v.text("p", tail(path, 60), hint) }
         button(mut v, l, "pick", s.t("Select Folder"), 160.0, .PickHistory)
-        v.text_box("n", "History is not ported yet; the folder is stored.", .Fill, .Hug, hint)
+        v.text_box("n", "This build records file paths only; no copies are written here.", .Fill, .Hug, hint)
     }
 }
 

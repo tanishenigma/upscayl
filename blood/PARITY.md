@@ -120,7 +120,7 @@ Channel string in code is the command name; behaviour listed here, group in brac
 - [ ] Guards: no image -> "Please select an image to upscale"; no output folder -> "Please select an output folder first"
 
 ### Select and load (`R/home.tsx`, `R/lib/valid-formats.ts`)
-- [ ] Valid: png jpg jpeg jfif webp, else "Invalid Image" toast and reset
+- [x] Valid: png jpg jpeg jfif webp, else "Invalid Image" toast and reset
 - [x] Selecting/dropping a file sets output dir to its folder unless `rememberOutputFolder`
 - [ ] Drop on empty viewport; double-click empty viewport opens picker
 - [ ] Paste image (needs output folder): writes `<out>/.temp-H-M-S-<name>` then loads it (`RC/main-content/index.tsx`)
@@ -277,8 +277,8 @@ Channel string in code is the command name; behaviour listed here, group in brac
 - [ ] `runs(id, kind upscale|bg_remove, input_path, input_sha256, output_path UNIQUE, thumb_path, settings JSON, batch_id, parent_run_id, created_at ms)` + 4 indexes
 - [ ] settings JSON: `entryKind, model, scale, saveImageAs, cloudTaskId`; upsert on output_path
 - [ ] Batch rows paired input/output by stem, one uuid batch_id, sha256 4 at a time (`E/utils/history.ts`)
-- [ ] Page query: 20 per page, filters all/upscayl/batch-upscayl/remove-background, batch collapsed to first row with count, newest/oldest
-- [ ] Delete single / batch / all (rows only, never files)
+- [x] Page query: 20 per page, filters all/upscayl/batch-upscayl/remove-background, batch collapsed to first row with count, newest/oldest
+- [x] Delete single / batch / all (rows only, never files)
 - [ ] History folder: default XDG data `upscayl` (other OS: appData); picker, open (the DB does not move with it)
 
 ### Thumbnails (`E/utils/history-thumbnail.ts`)

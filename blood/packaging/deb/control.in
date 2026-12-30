@@ -3,8 +3,8 @@ Version: @VERSION@
 Architecture: amd64
 Maintainer: Upscayl Blood port <noreply@upscayl.org>
 Installed-Size: @SIZE@
-Depends: libc6 (>= 2.38), libgcc-s1, libgomp1, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-randr0, libharfbuzz0b, libfontconfig1, libfreetype6, libdbus-1-3
-Recommends: xdg-desktop-portal, libimage-exiftool-perl, mesa-vulkan-drivers
+Depends: libc6 (>= 2.38), libgcc-s1, libgomp1, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-randr0, libharfbuzz0b, libfontconfig1, libfreetype6, libdbus-1-3, curl
+Recommends: xdg-desktop-portal, libimage-exiftool-perl, mesa-vulkan-drivers, libsecret-tools, xdg-utils, wl-clipboard, zenity, unzip
 Section: graphics
 Priority: optional
 Description: AI image upscaler (Blood port of Upscayl)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build packaging/dist: the AppDir tree, a tarball, a .deb, and an AppImage if
 # appimagetool is already installed. Downloads and installs nothing.
-# Env: BINARY=<path> skips compiling; SOURCE_DATE_EPOCH is honoured by tar.
+# Env: OPT=<level> (default 1: Clang 23.1.5 miscompiles at -O2/-O3); BINARY=<path> skips compiling; SOURCE_DATE_EPOCH is honoured by tar.
 set -euo pipefail
 pkg="$(cd "$(dirname "$0")" && pwd)"
 blood_dir="$(dirname "$pkg")"
@@ -28,13 +28,18 @@ mkdir -p "$lib/lib" "$lib/resources/linux/bin" "$app/usr/bin" "$share/applicatio
 if [ -n "${BINARY:-}" ]; then
     cp -- "$BINARY" "$lib/upscayl-blood"
 else
-    (cd "$blood_dir" && blood build app/main.blood --release ${OPT:+--opt "$OPT"} -o "$lib/upscayl-blood")
+    (cd "$blood_dir" && blood build app/main.blood --release --opt "${OPT:-1}" -o "$lib/upscayl-blood")
 fi
 chmod 755 "$lib/upscayl-blood"
 
 install -m644 "$WGPU_PREFIX/lib/libwgpu_native.so" "$lib/lib/"
 install -m755 "$repo/resources/linux/bin/upscayl-bin" "$lib/resources/linux/bin/"
 cp -r "$repo/resources/models" "$lib/resources/models"
+# Translations and model preview pictures, read from UPSCAYL_ROOT at run time.
+mkdir -p "$lib/renderer/public"
+cp -r "$repo/renderer/locales" "$lib/renderer/locales"
+cp -r "$repo/renderer/public/model-comparison" "$lib/renderer/public/model-comparison"
+install -m644 "$blood_dir/app/icons/LICENSE.lucide" "$share/licenses/upscayl-blood/"
 install -m755 "$pkg/AppRun" "$app/AppRun"
 install -m755 "$pkg/AppRun" "$app/usr/bin/upscayl-blood"
 

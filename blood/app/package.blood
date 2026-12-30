@@ -7,6 +7,10 @@ Package {
         Dep { name: "ui.tokens" }
         Dep { name: "image" }
         Dep { name: "core" }
+        Dep { name: "history", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "history_view", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     ffi: Ffi {
         symbols: ["upl_*"]

@@ -1,0 +1,97 @@
+/// Command palette (command-palette.tsx) and the Imagine download dialog.
+namespace upscayl
+
+pub struct Command {
+    label: str,
+    group: str,
+    keywords: str,
+    icon: upscayl.icons.Icon,
+    msg: Msg,
+}
+
+/// Keeps the command if every space-separated term of the query matches its
+/// label, group or keywords.
+fn add(mut v: Vec<Command>, q: str, group: str, label: str, keywords: str, icon: upscayl.icons.Icon, move msg: Msg) {
+    let hay = std.text.ascii_lower_str("$label $group $keywords")
+    for term in q.split(" ") {
+        if !term.is_empty() && !hay.contains(term) { return }
+    }
+    v.push(Command { label: label.clone(), group: group.clone(), keywords: keywords.clone(), icon, msg })
+}
+
+fn state_of(label: str, on: bool) -> str { "$label: ${if on { "On" } else { "Off" }}" }
+
+pub fn matching(s: State) -> Vec<Command> {
+    let q = std.text.ascii_lower_str(s.query)
+    let v: Vec<Command> = Vec.new()
+    add(mut v, q, "Navigation", "Home", "upscale", .Home, .Show(HOME))
+    add(mut v, q, "Navigation", "Remove background", "cutout eraser", .Eraser, .Show(CUTOUT))
+    add(mut v, q, "Navigation", "History", "log past", .History, .Show(HISTORY))
+    add(mut v, q, "Navigation", "Upscayl Cloud", "account login", .Cloud, .CloudTab(true))
+    add(mut v, q, "Actions", "Select Image", "open upload file", .FileImage, .PickImage)
+    add(mut v, q, "Actions", "Select Folder", "batch open", .FolderOpen, .PickBatch)
+    add(mut v, q, "Actions", "Paste Image", "clipboard", .Image, .PasteImage)
+    add(mut v, q, "Actions", "Set Output Folder", "save", .Folder, .PickOutput)
+    let reduce = match s.settings.reduceAnimations {
+        .Some(x) => x,
+        .None => false,
+    }
+    add(mut v, q, "Quick Toggles", state_of("Expanded Mode", s.settings.sidenavExpanded), "sidebar labels", .Settings, .Toggle(.Expanded))
+    add(mut v, q, "Quick Toggles", state_of("Reduce Animations", reduce), "motion", .Settings, .Toggle(.ReduceAnimations))
+    add(mut v, q, "Quick Toggles", state_of("Double Upscayl", s.settings.doubleUpscayl), "twice", .Layers, .ToggleDouble)
+    add(mut v, q, "Quick Toggles", state_of("TTA Mode", s.settings.ttaMode), "quality", .Cpu, .Toggle(.Tta))
+    add(mut v, q, "Quick Toggles", state_of("Overwrite", s.settings.overwrite), "previous", .Settings, .Toggle(.Overwrite))
+    add(mut v, q, "Quick Toggles", state_of("Remember Output Folder", s.settings.rememberOutputFolder), "save", .Folder, .Toggle(.RememberOutput))
+    add(mut v, q, "Quick Toggles", state_of("Notifications", !s.settings.turnOffNotifications), "notify", .Bell, .Toggle(.Notifications))
+    let icons = [upscayl.icons.Icon.Palette, upscayl.icons.Icon.Cpu, upscayl.icons.Icon.ImageSettings, upscayl.icons.Icon.MonitorCog, upscayl.icons.Icon.FileText, upscayl.icons.Icon.CircleQuestionMark]
+    let words = ["theme language expanded", "gpu tile tta models imagine", "format metadata scale width compression output overwrite history", "notifications reset system info", "logs copy", "help docs donate"]
+    for i in 0..6u64 {
+        add(mut v, q, "Settings", CATEGORIES[i], words[i], icons[i], .PaletteSettings(i))
+    }
+    v
+}
+
+/// Where `Ctrl+K` puts the keyboard.
+pub fn palette_field() -> ui.Id { ui.key("window").child("palette").child("center").child("panel").child("query") }
+
+pub fn palette_dialog(s: State, mut v: ui.View<Msg>, l: Look, vw: f32, vh: f32) {
+    let input = v.style(ui.Style { bg: .Some(rgb(l.p.fg, 0.05)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 10.0, color: .Some(rgb(l.p.fg, 1.0)), font: font(l, 14.0, ui.FACE_REGULAR, ui.TextAlign.Left), pad: ui.Insets.all(9.0) })
+    let hint = ink(mut v, l, 12.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let h = std.num.min(vh - 40.0, 440.0)
+    modal(mut v, l, "palette", std.num.min(vw - 40.0, 520.0), h, .Palette) { mut v =>
+        v.key(.Up, ui.Mods {}, .PaletteMove(-1))
+        v.key(.Down, ui.Mods {}, .PaletteMove(1))
+        v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, .PaletteMove(-1))
+        v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true }, .PaletteMove(1))
+        v.key(.Enter, ui.Mods {}, .PaletteEnter)
+        v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .Palette)
+        v.field("query", "Search commands", s.query, ui.FieldSpec { w: .Fill, style: input }, { move text => Msg.PaletteQuery(text.clone()) })
+        v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+            let found = matching(s)
+            if found.is_empty() { v.text("none", "No results found.", hint) }
+            // Keep the selection on screen without a scroll call: show a window around it.
+            let from = if s.pick > 6 { s.pick - 6 } else { 0u64 }
+            for i in 0..found.len() {
+                if i < from || i >= from + 10 { continue }
+                v.col_ix(i, ui.Box { w: .Fill }) { mut v =>
+                    icon_row(mut v, l, "c", found[i].icon, "${found[i].label}  ·  ${found[i].group}", i == s.pick, 34.0, 9.0, .PaletteRun(i))
+                }
+            }
+        }
+    }
+}
+
+pub fn download_dialog(s: State, mut v: ui.View<Msg>, l: Look, vw: f32, vh: f32) {
+    let title = ink(mut v, l, 16.0, ui.FACE_SEMIBOLD, l.p.fg)
+    let text = ink(mut v, l, 13.0, ui.FACE_REGULAR, l.p.muted_fg)
+    let cancel = chip(mut v, l, false, 10.0, 12.0)
+    let ok = chip(mut v, l, true, 10.0, 12.0)
+    modal(mut v, l, "download", std.num.min(vw - 40.0, 420.0), std.num.min(vh - 40.0, 180.0), .CancelDownload) { mut v =>
+        v.text("t", "Download Upscayl Imagine?", title)
+        v.text_box("d", "Upscayl Imagine needs about 8 GB of downloads: the engine from GitHub and the model from Hugging Face.", .Fill, .Fill, text)
+        v.row("foot", ui.Box { w: .Fill, gap: 8.0, justify: ui.Justify.End }) { mut v =>
+            v.button_box("cancel", s.t("Cancel"), .Fixed { pt: 110.0 }, .Fixed { pt: 32.0 }, cancel, .CancelDownload)
+            v.button_box("ok", "Download", .Fixed { pt: 130.0 }, .Fixed { pt: 32.0 }, ok, .ConfirmDownload)
+        }
+    }
+}

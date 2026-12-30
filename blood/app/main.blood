@@ -1,6 +1,7 @@
 /// usage: upscayl [--image FILE] [--drop PATH] [--output DIR] [--run]
 ///                [--models] [--double] [--stop-after PCT]
 ///                [--folder DIR] [--settings N] [--languages] [--lang CODE] [--theme ID]
+///                [--model ID] [--screen cutout|history|cloud] [--cut FILE] [--palette]
 ///                [--shot OUT.png [--size WxH] [--split R] [--shot-at PCT]]
 /// `--shot` renders headless, drives the job to the end and exits.
 namespace upscayl
@@ -24,6 +25,10 @@ pub struct Options {
     double: bool = false,
     w: f32 = 960.0,
     h: f32 = 720.0,
+    model: str = "",
+    screen: str = "",
+    cut: str = "",
+    palette: bool = false,
 }
 
 pub struct Paths {
@@ -37,7 +42,7 @@ struct Links {
     picked: std.sync.Channel<PickReply>,
     load: std.sync.Channel<LoadRequest>,
     loaded: std.sync.Channel<Loaded>,
-    jobs: std.sync.Channel<Job>,
+    jobs: std.sync.Channel<JobMsg>,
     open: std.sync.Channel<str>,
     events: std.sync.Channel<core.protocol.Event>,
     finished: std.sync.Channel<bool>,
@@ -55,6 +60,27 @@ struct Loop {
     preview: Vec<ui.ImageId> = Vec.new(),
     /// Art keys asked for and not yet back.
     asked: Map<str, bool> = Map.new(),
+    /// When the loaded Imagine server is told to stop; 0 when there is none.
+    unload_at: u64 = 0,
+    /// The job in flight uses the Imagine server.
+    imagine: bool = false,
+    next_refresh: u64 = 0,
+    /// Input of the cloud upload in flight.
+    cloud_input: str = "",
+}
+
+/// Channels of the screens added around the upscale slice.
+struct Extra {
+    cut: upscayl.cutout.Link,
+    hist: history_view.Links,
+    requests: std.sync.Channel<upscayl.cloud.Request>,
+    replies: std.sync.Channel<upscayl.cloud.Reply>,
+    progress: std.sync.Channel<str>,
+    cloud_stop: std.sync.Channel<bool>,
+    runs: std.sync.Channel<history.NewRun>,
+    recorded: std.sync.Channel<bool>,
+    paste: std.sync.Channel<str>,
+    pasted: std.sync.Channel<str>,
 }
 
 fn options(args: Vec<str>) -> Options {
@@ -68,9 +94,13 @@ fn options(args: Vec<str>) -> Options {
         if a == "--models" { o.models = true; continue }
         if a == "--languages" { o.languages = true; continue }
         if a == "--double" { o.double = true; continue }
+        if a == "--palette" { o.palette = true; continue }
         if next.is_empty() { continue }
         i += 1
         if a == "--image" { o.image = next.clone() }
+        if a == "--model" { o.model = next.clone() }
+        if a == "--screen" { o.screen = next.clone() }
+        if a == "--cut" { o.cut = next.clone() }
         if a == "--drop" { o.drop = next.clone() }
         if a == "--folder" { o.folder = next.clone() }
         if a == "--lang" { o.lang = next.clone() }
@@ -156,7 +186,7 @@ pub fn main() -> u8 {
 }
 
 fn run(move o: Options) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.DropHost } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.DropHost } {
     let p = paths()
     // Resolves to this binary in the spawned child too.
     let exe = "/proc/self/exe"
@@ -187,7 +217,7 @@ fn run(move o: Options) -> u8
         picked: std.sync.Channel<PickReply>.new(0),
         load: std.sync.Channel<LoadRequest>.new(0),
         loaded: std.sync.Channel<Loaded>.new(0),
-        jobs: std.sync.Channel<Job>.new(0),
+        jobs: std.sync.Channel<JobMsg>.new(0),
         open: std.sync.Channel<str>.new(0),
         events: std.sync.Channel<core.protocol.Event>.new(0),
         finished: std.sync.Channel<bool>.new(0),
@@ -205,6 +235,52 @@ fn run(move o: Options) -> u8
         if state.settings.savedOutputPath is .Some(dir) { state.output_dir = dir.clone() }
     }
     if o.double { state.settings.doubleUpscayl = true }
+    if !o.model.is_empty() { state.settings.selectedModelId = o.model.clone() }
+
+    // History: this fork's own database. The migration runs before any worker.
+    let home = env("HOME", ".")
+    let config = core.paths.xdg(std.sys.Env.var("XDG_CONFIG_HOME"), home, ".config")
+    let data = core.paths.xdg(std.sys.Env.var("XDG_DATA_HOME"), home, ".local/share")
+    let db = history.db_path(config)
+    let kept: Vec<str> = Vec.new()
+    // The UI's own connection; an empty in-memory one if the file is unusable.
+    let ui_db = ":memory:"
+    try {
+        std.sys.Fs.make_dir_all(core.paths.directory(db))?
+        provide { sql.sqlite.Open(db, .{}) } {
+            history.migrate()?
+            kept = history.handoff_paths()?
+        }
+        ui_db = db.clone()
+    } catch {
+        _ => std.sys.Stdio.eprintln("history database unavailable: $db"),
+    }
+
+    let cut_config = upscayl.cutout.Config {
+        install: core.cutout.engine.find(core.cutout.engine.roots(env("WITHOUTBG_ROOT", ""), p.root), "linux-x64"),
+        cutouts: core.cutout.engine.output_dir(data),
+        handoffs: "$config/upscayl-blood/cutout-handoffs",
+        downloads: "$home/Downloads",
+    }
+    core.cutout.files.clean_up(cut_config.handoffs, kept)
+    let cut = upscayl.cutout.runner(cut_config)
+    state.cut.recent = state.settings.removeBackgroundRecentColors.clone()
+
+    // Only the packaged launcher sets UPSCAYL_ROOT.
+    let packaged = !env("UPSCAYL_ROOT", "").is_empty()
+    let extra = Extra {
+        cut: upscayl.cutout.link(),
+        hist: history_view.links(),
+        requests: std.sync.Channel<upscayl.cloud.Request>.new(0),
+        replies: std.sync.Channel<upscayl.cloud.Reply>.new(0),
+        progress: std.sync.Channel<str>.new(0),
+        cloud_stop: std.sync.Channel<bool>.new(1),
+        runs: std.sync.Channel<history.NewRun>.new(0),
+        recorded: std.sync.Channel<bool>.new(0),
+        paste: std.sync.Channel<str>.new(0),
+        pasted: std.sync.Channel<str>.new(0),
+    }
+    if !headless { state.cloud.effects.push_back(.Restore) }
     let app = Loop { state: move state }
 
     let code = 0u8
@@ -213,7 +289,33 @@ fn run(move o: Options) -> u8
         let loader = fork { load_worker(temp, links.load, links.loaded) }
         let jobber = fork { job_worker(ctx, links.jobs, links.events, links.finished, links.stop) }
         let opener = fork { open_worker(links.open) }
-        code = window_loop(mut sh, mut app, o, links, p)
+        let decoder = fork { history_view.decode_worker(extra.hist.jobs, extra.hist.done) }
+        let engine = fork { upscayl.cutout.engine_worker(extra.cut) }
+        let studio = fork { upscayl.cutout.studio_worker(cut_config, extra.cut) }
+        let clouder = fork { upscayl.cloud.worker(core.cloud.Client { cfg: if packaged { core.cloud.production() } else { core.cloud.development() } }, extra.requests, extra.replies, extra.progress, extra.cloud_stop) }
+        let recorder = fork { record_worker(db, extra.runs, extra.recorded) }
+        let paster = fork { paste_worker(extra.paste, extra.pasted) }
+        try {
+            provide { sql.sqlite.Open(ui_db, .{}) } { code = window_loop(mut sh, mut app, mut cut, o, links, extra, p) }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("history database unavailable: $ui_db")
+                code = 3u8
+            },
+        }
+
+        upscayl.cutout.close(mut cut, extra.cut)
+        let _ = extra.cloud_stop.try_send(true)
+        extra.hist.jobs.close()
+        extra.requests.close()
+        extra.runs.close()
+        extra.paste.close()
+        decoder.join_ok()
+        engine.join_ok()
+        studio.join_ok()
+        clouder.join_ok()
+        recorder.join_ok()
+        paster.join_ok()
 
         // Stop whatever is still running so the joins below return.
         let _ = links.stop.try_send(true)
@@ -239,12 +341,26 @@ fn run(move o: Options) -> u8
     events.close_drain { move _ => {} }
     finished.close_drain { move _ => {} }
     stop.close_drain { move _ => {} }
+    let Extra { cut: cut_link, hist, requests, replies, progress, cloud_stop, runs, recorded, paste, pasted } = move extra
+    upscayl.cutout.drain(move cut_link)
+    history_view.close_links(move hist)
+    requests.close_drain { move _ => {} }
+    replies.close_drain { move _ => {} }
+    progress.close_drain { move _ => {} }
+    cloud_stop.close_drain { move _ => {} }
+    runs.close_drain { move _ => {} }
+    recorded.close_drain { move _ => {} }
+    paste.close_drain { move _ => {} }
+    pasted.close_drain { move _ => {} }
+    history_view.release(mut sh, mut app.state.history)
     sh.close()
     code
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    update(mut s, msg)
+    let was = s.palette_open
+    update(mut s, move msg)
+    if s.palette_open && !was { cmds.focus(palette_field()) }
     move cmds
 }
 
@@ -256,7 +372,7 @@ fn save(s: State, path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-fn perform(mut sh: ui.Window, mut app: Loop, links: Links, p: Paths) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+fn perform(mut sh: ui.Window, mut app: Loop, links: Links, extra: Extra, p: Paths) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     while true {
         let next = app.state.effects.pop_front()
         let .Some(effect) = move next else { break }
@@ -278,16 +394,29 @@ fn perform(mut sh: ui.Window, mut app: Loop, links: Links, p: Paths) needs { std
                         .None => "",
                     },
                 }
+                let sd = app.state.batch.is_none() && core.models.is_sd_cpp(app.state.settings.selectedModelId)
+                if sd && !app.state.allow_download {
+                    let config = core.sdcpp.Config {}
+                    if !core.sdcpp.missing(config, core.sdcpp.paths(core.sdcpp.data_root(config))).is_empty() {
+                        app.state.running = false
+                        app.state.status = ""
+                        app.state.confirm_download = true
+                        continue
+                    }
+                }
+                app.imagine = sd
+                app.unload_at = 0
                 // A stop left over from the last job must not cancel this one.
                 let _ = links.stop.try_recv()
                 app.output = ""
                 app.state.settings.userStats.lastUsedAt = ui.WindowHost.now_ns() / 1_000_000
                 std.sys.Stdio.eprintln("upscayl ${input}")
-                let _ = links.jobs.try_send(Job {
+                let _ = links.jobs.try_send(.Run { job: Job {
                     command: command(app.state, input),
                     custom_models: app.state.settings.customModelsPath.clone(),
                     quiet: app.state.settings.turnOffNotifications,
-                })
+                    allow_download: app.state.allow_download,
+                } })
             }
             .Stop => {
                 let _ = links.stop.try_send(true)
@@ -299,6 +428,13 @@ fn perform(mut sh: ui.Window, mut app: Loop, links: Links, p: Paths) needs { std
             }
             .Open { target } => {
                 let _ = links.open.try_send(target.clone())
+            }
+            .Paste => {
+                if app.state.output_dir.is_empty() {
+                    app.state.toast = "Please select an output folder first"
+                } else {
+                    let _ = extra.paste.try_send("${app.state.output_dir}/.temp-${ui.WindowHost.now_ns()}-paste")
+                }
             }
         }
     }
@@ -361,7 +497,7 @@ fn loaded(mut sh: ui.Window, mut app: Loop, move l: Loaded) needs { ui.WindowHos
 }
 
 /// Drains the workers. True if anything on screen may have changed.
-fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
+fn pump(mut sh: ui.Window, mut app: Loop, links: Links, extra: Extra, stop_after: f64) -> bool
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
     let changed = false
     while true {
@@ -376,6 +512,7 @@ fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
                 } else if !picked.path.is_empty() {
                     chosen(mut app.state, picked.ask, picked.path)
                 }
+                if picked.ask == .Original { app.state.history.wants_original = false }
             },
             .Err(_) => break,
         }
@@ -400,6 +537,9 @@ fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
                 app.state.logs.push(line.clone())
             }
             .Ok(.Notify { title, body }) => notify(title, body),
+            .Ok(.History { kind, input, output, model, scale, save_as }) => {
+                let _ = extra.runs.try_send(history.NewRun { kind, input_path: input, output_path: output, model, scale, save_as })
+            },
             .Ok(e) => {
                 changed = true
                 if engine_event(mut app.state, move e) is .Some(out) { app.output = out.clone() }
@@ -412,6 +552,8 @@ fn pump(mut sh: ui.Window, mut app: Loop, links: Links, stop_after: f64) -> bool
     }
     if done {
         changed = true
+        let minutes = app.state.settings.keepModelMinutes
+        if app.imagine && minutes > 0 { app.unload_at = ui.WindowHost.now_ns() + minutes * 60_000_000_000 }
         let stopped = app.state.stopping
         app.state.running = false
         app.state.stopping = false
@@ -461,7 +603,137 @@ fn notify(title: str, body: str) needs { std.sys.Process, std.sys.Stdio } {
     }
 }
 
-fn busy(app: Loop) -> bool { app.loads > 0 || app.state.running || app.state.effects.len() > 0 }
+fn busy(app: Loop) -> bool {
+    app.loads > 0 || app.state.running || app.state.effects.len() > 0 || app.state.cut.status == .Processing || app.state.cut.previewing
+}
+
+/// Feeds the cloud panel its input, forwards its requests and applies replies.
+fn cloud(mut app: Loop, extra: Extra) -> bool needs { std.sys.Stdio, ui.WindowHost } {
+    let changed = false
+    let image = match app.state.image {
+        .Some(i) => (i.path.clone(), i.w, i.h),
+        .None => ("", 0u64, 0u64),
+    }
+    let (path, w, h) = move image
+    app.state.cloud.input = upscayl.cloud.Input {
+        image: path, width: w, height: h,
+        output_dir: app.state.output_dir.clone(),
+        scale: app.state.settings.scale.clone(),
+        save_as: app.state.settings.saveImageAs.clone(),
+        compression: "${app.state.settings.compression}",
+        overwrite: app.state.settings.overwrite,
+    }
+    let now = ui.WindowHost.now_ns()
+    if app.state.cloud.signed_in && !app.state.cloud.busy && now >= app.next_refresh {
+        app.next_refresh = now + 30_000_000_000
+        app.state.cloud.effects.push_back(.Refresh)
+    }
+    while true {
+        let next = app.state.cloud.effects.pop_front()
+        let .Some(request) = move next else { break }
+        if request is .Upload { .. } { app.cloud_input = app.state.cloud.input.image.clone() }
+        let _ = extra.requests.try_send(move request)
+    }
+    if app.state.cloud.stop {
+        let _ = extra.cloud_stop.try_send(true)
+    }
+    while true {
+        let next = extra.replies.try_recv()
+        match move next {
+            .Ok(reply) => {
+                changed = true
+                if reply is .Uploaded { done } {
+                    let _ = extra.runs.try_send(history.NewRun {
+                        kind: "upscayl", input_path: app.cloud_input.clone(), output_path: done.output.clone(),
+                        model: "cloud", scale: app.state.settings.scale.clone(), cloud_task_id: done.task.clone(),
+                    })
+                }
+                upscayl.cloud.apply(mut app.state.cloud, move reply)
+            },
+            .Err(_) => break,
+        }
+    }
+    while true {
+        let next = extra.progress.try_recv()
+        match move next {
+            .Ok(text) => {
+                app.state.cloud.progress = text
+                changed = true
+            },
+            .Err(_) => break,
+        }
+    }
+    changed
+}
+
+/// Pickers, drops and replies of the cutout, history and cloud screens.
+fn screens(mut sh: ui.Window, mut app: Loop, mut cut: upscayl.cutout.Runner, links: Links, extra: Extra) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
+    let changed = false
+    let now = ui.WindowHost.now_ns()
+    if app.unload_at > 0 && now >= app.unload_at && !app.state.running {
+        app.unload_at = 0
+        let _ = links.jobs.try_send(.Unload)
+    }
+
+    app.state.cut.busy_upscaling = app.state.running
+    app.state.cut.output_is_jpg = app.state.settings.saveImageAs == "jpg"
+    app.state.cut.remembered_dir = if app.state.settings.rememberOutputFolder {
+        app.state.settings.savedOutputPath.clone().unwrap_or("")
+    } else {
+        ""
+    }
+    if upscayl.cutout.pump(mut sh, mut app.state.cut, mut cut, extra.cut) { changed = true }
+    while true {
+        let next = app.state.cut.out.pop_front()
+        let .Some(out) = move next else { break }
+        changed = true
+        match move out {
+            .PickImage => ask(mut app, links, .CutImage),
+            .PickFolder => ask(mut app, links, .CutFolder),
+            .SendToUpscayl { path, jpg_warning } => {
+                let keep = app.state.output_dir.clone()
+                app.state.screen = HOME
+                app.state.cloud_tab = false
+                open_image(mut app.state, path)
+                if !keep.is_empty() { app.state.output_dir = keep.clone() }
+                if jpg_warning { app.state.toast = "JPG output drops the transparency" }
+            }
+            .History { input, output, .. } => {
+                let _ = extra.runs.try_send(history.NewRun { kind: "remove-background", input_path: input, output_path: output })
+            }
+            .ShowInFolder { path } => {
+                let _ = links.open.try_send(core.paths.directory(path))
+            }
+            .Recents { colors } => {
+                app.state.settings.removeBackgroundRecentColors = colors
+                app.state.effects.push_back(.Save)
+            }
+        }
+    }
+
+    while extra.recorded.try_recv() is .Ok(_) {
+        history_view.refresh(mut app.state.history)
+    }
+    if app.state.screen == HISTORY {
+        if history_view.pump(mut sh, mut app.state.history, extra.hist) { changed = true }
+        if app.state.history.wants_original { ask(mut app, links, .Original) }
+    } else {
+        history_view.release(mut sh, mut app.state.history)
+    }
+    if cloud(mut app, extra) { changed = true }
+    while extra.pasted.try_recv() is .Ok(file) {
+        changed = true
+        if file.is_empty() {
+            app.state.toast = "No image in the clipboard"
+        } else {
+            let keep = app.state.output_dir.clone()
+            open_image(mut app.state, file)
+            app.state.output_dir = keep.clone()
+        }
+    }
+    changed
+}
 
 /// Releases previews that are no longer shown.
 fn collect(mut sh: ui.Window, mut app: Loop) needs { ui.WindowHost } {
@@ -475,8 +747,8 @@ fn collect(mut sh: ui.Window, mut app: Loop) needs { ui.WindowHost } {
     app.preview = move keep
 }
 
-fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Paths) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.DropHost } {
+fn window_loop(mut sh: ui.Window, mut app: Loop, mut cut: upscayl.cutout.Runner, o: Options, links: Links, extra: Extra, p: Paths) -> u8
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, ui.WindowHost, ui.DropHost } {
     let w = ui.Scene.open<Msg>(512, o.w, o.h)
     let outline = ui.OutlineText { advance: 7.5 }
     w.input_with(mut app.state, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, on)
@@ -496,12 +768,21 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
         app.state.category = o.category.to_u64()
         app.state.languages_open = o.languages
     }
+    if o.screen == "cutout" { update(mut app.state, .Show(CUTOUT)) }
+    if o.screen == "history" { update(mut app.state, .Show(HISTORY)) }
+    if o.screen == "cloud" { update(mut app.state, .CloudTab(true)) }
+    if !o.cut.is_empty() {
+        app.state.screen = CUTOUT
+        upscayl.cutout.open(mut app.state.cut, o.cut)
+    }
+    if o.palette { w.input_with(mut app.state, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, on) }
+    let want_palette = o.palette
     let want_run = o.run
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let open = true
     let settled = 0u64
     while open {
-        perform(mut sh, mut app, links, p)
+        perform(mut sh, mut app, links, extra, p)
         if headless {
             try { std.tasks.sleep(std.time.millis(16))? } catch { _ => break }
         } else {
@@ -509,11 +790,17 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
             open = sh.poll_inputs_with(16u64, mut into, mut w, mut app.state, outline, draw, on)
             if !open { break }
         }
-        let changed = pump(mut sh, mut app, links, o.stop_after)
+        if want_palette {
+            want_palette = false
+            // Through the real shortcut, so focus is exercised too.
+            w.input_with(mut app.state, .Key { key: .Char { ch: 107u32 }, mods: ui.Mods { ctrl: true } }, draw, on)
+        }
+        let changed = pump(mut sh, mut app, links, extra, o.stop_after)
+        if screens(mut sh, mut app, mut cut, links, extra) { changed = true }
         while sh.file_drag() is .Some(d) {
             match move d {
                 .Drop { paths } => {
-                    if paths.len() > 0 { dropped(mut app.state, paths[0]) }
+                    if paths.len() > 0 { route_drop(mut app.state, paths[0]) }
                     changed = true
                 }
                 _ => {}
@@ -525,7 +812,7 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
             update(mut app.state, .Action)
             changed = true
         }
-        perform(mut sh, mut app, links, p)
+        perform(mut sh, mut app, links, extra, p)
         art_requests(mut app, links)
         collect(mut sh, mut app)
         if changed { w.invalidate() }
@@ -541,7 +828,7 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
         }
         let idle = !busy(app) && !want_run
         settled = if idle { settled + 1 } else { 0u64 }
-        if headless && settled > 20 {
+        if headless && settled > 60 {
             if o.split >= 0.0 { app.state.split = o.split }
             w.invalidate()
             let last = w.step_host_with(app.state, mut sh, draw)
@@ -552,6 +839,17 @@ fn window_loop(mut sh: ui.Window, mut app: Loop, o: Options, links: Links, p: Pa
         }
     }
     0
+}
+
+fn route_drop(mut s: State, path: str) needs { std.sys.Fs } {
+    if s.screen != CUTOUT {
+        s.screen = HOME
+        dropped(mut s, path)
+        return
+    }
+    let dir = try { std.sys.Fs.list(path)?; true } catch { _ => false }
+    if dir { s.cut.toast = "Drop one image file at a time. Folders are not supported here." }
+    else { upscayl.cutout.open(mut s.cut, path) }
 }
 
 /// A file or folder dropped on the window.
@@ -573,6 +871,9 @@ fn chosen(mut s: State, what: Ask, path: str) needs { std.sys.Fs } {
             }
         }
         .Models => choose_models(mut s, path),
+        .Original => history_view.set_original(mut s.history, path),
+        .CutImage => upscayl.cutout.open(mut s.cut, path),
+        .CutFolder => upscayl.cutout.set_output_dir(mut s.cut, path),
         .History => {
             s.settings.historyFolder = .Some(path.clone())
             s.effects.push_back(.Save)

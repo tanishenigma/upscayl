@@ -17,6 +17,12 @@ BuildRequires:  zstd
 %global __requires_exclude ^libwgpu_native\\.so.*$
 %global __provides_exclude ^libwgpu_native\\.so.*$
 Requires:       vulkan-loader
+Requires:       curl
+Recommends:     libsecret
+Recommends:     xdg-utils
+Recommends:     wl-clipboard
+Recommends:     zenity
+Recommends:     unzip
 Recommends:     xdg-desktop-portal
 Recommends:     perl-Image-ExifTool
 

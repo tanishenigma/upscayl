@@ -10,6 +10,8 @@ pub fn modal(mut v: ui.View<Msg>, l: Look, key: str, w: f32, h: f32, move close:
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 10.0, pad: ui.Insets.all(14.0), style: panel }) { mut v =>
                 v.on_click(.Swallow)
+                // A modal hides the window's own shortcuts, so Escape is bound here too.
+                v.key(.Escape, ui.Mods {}, .Escape)
                 body(mut v)
             }
         }
@@ -40,7 +42,7 @@ fn comparison(s: State, mut v: ui.View<Msg>, l: Look, bw: f32, bh: f32) {
         let (w, h) = contain(b.w, b.h, bw, bh)
         compare(mut v, l, a.id, b.id, w, h, s.preview_split, s.t("Before"), s.t("After"), |r| Msg.PreviewSplit(r))
     } else {
-        let text = if !core.models.is_built_in(s.draft) { "No bundled preview" } else if before is .Some(_) && after is .Some(_) { "Comparison preview unavailable" } else { "Loading image..." }
+        let text = if !core.models.is_built_in(s.draft) || core.models.is_sd_cpp(s.draft) { "No bundled preview" } else if before is .Some(_) && after is .Some(_) { "Comparison preview unavailable" } else { "Loading image..." }
         v.col("none", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
             v.text_box("t", text, .Fill, .Hug, sub)
         }

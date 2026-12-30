@@ -61,6 +61,11 @@ pub fn tail(text: str, max: u64) -> str {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { ctrl: true }
+    v.key(.Char { ch: 107u32 }, ctrl, .Palette)
+    v.key(.Char { ch: 44u32 }, ctrl, .Settings)
+    v.key(.Char { ch: 118u32 }, ctrl, .PasteImage)
+    v.key(.Escape, ui.Mods {}, .Escape)
     let l = look(s)
     let vw = v.width()
     let vh = v.height()
@@ -70,33 +75,61 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
             rail(s, mut v, l, rail_w)
-            sidebar(s, mut v, l)
-            viewport(s, mut v, l, vw - rail_w - SIDE_W - 32.0, vh - 16.0)
+            let area_w = vw - rail_w - 24.0
+            if s.screen == CUTOUT {
+                v.scope("cutout", |move m: upscayl.cutout.Msg| -> Msg { .Cutout { m: move m } },
+                    |mut v| upscayl.cutout.view(s.cut, mut v, area_w, vh - 16.0))
+            } else if s.screen == HISTORY {
+                history_view.view<Msg>(s.history, mut v, area_w, vh - 16.0, |m| Msg.History(m))
+            } else {
+                sidebar(s, mut v, l)
+                viewport(s, mut v, l, vw - rail_w - SIDE_W - 32.0, vh - 16.0)
+            }
         }
         if s.models_open { model_dialog(s, mut v, l, vw, vh) }
         if s.settings_open { settings_dialog(s, mut v, l, vw, vh) }
+        if s.confirm_download { download_dialog(s, mut v, l, vw, vh) }
+        if s.palette_open { palette_dialog(s, mut v, l, vw, vh) }
         if !s.toast.is_empty() { toast(s, mut v, l) }
     }
 }
 
 fn rail(s: State, mut v: ui.View<Msg>, l: Look, width: f32) {
     let panel = v.style(ui.Style { bg: .Some(rgb(l.p.card, 1.0)), border: .Some(rgb(l.p.border, 1.0)), border_w: 1.0, radius: 27.0 })
-    let wide = s.settings.sidenavExpanded
-    let face = Look { base: if wide { l.base } else { 0u8 }, ..l }
-    let on = chip(mut v, face, true, 20.0, 14.0)
-    let off = chip(mut v, face, false, 20.0, 14.0)
     v.col("rail", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, pad: ui.Insets.all(7.0), style: panel, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-        v.col("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            v.button_box("home", rail_label(s, wide, "Home", "⌂"), .Fill, .Fixed { pt: 46.0 }, on, .Dismiss)
-            v.button_box("bg", rail_label(s, wide, "Remove background", "BG"), .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
-            v.button_box("history", rail_label(s, wide, "History", "Log"), .Fill, .Fixed { pt: 46.0 }, off, .NotPorted)
+        v.col("top", ui.Box { w: .Fill, gap: 8.0, align: ui.Align.Center }) { mut v =>
+            upscayl.icons.logo(mut v, "logo", 40.0)
+            nav(s, mut v, l, "home", .Home, "Home", s.screen == HOME, .Show(HOME))
+            nav(s, mut v, l, "bg", .Eraser, "Remove background", s.screen == CUTOUT, .Show(CUTOUT))
+            nav(s, mut v, l, "history", .History, "History", s.screen == HISTORY, .Show(HISTORY))
+            nav(s, mut v, l, "search", .Search, "Search", s.palette_open, .Palette)
         }
-        v.button_box("settings", rail_label(s, wide, "Settings", "Set"), .Fill, .Fixed { pt: 46.0 }, off, .ToggleSettings)
+        v.col("bottom", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            nav(s, mut v, l, "settings", .Settings, "Settings", s.settings_open, .ToggleSettings)
+            nav(s, mut v, l, "account", .User, "Account", s.screen == HOME && s.cloud_tab, .CloudTab(true))
+        }
     }
 }
 
-fn rail_label(s: State, wide: bool, name: str, short: str) -> str {
-    if wide { s.t(name) } else { short.clone() }
+/// An icon, with its label beside it when `label` is set.
+pub fn icon_row(mut v: ui.View<Msg>, l: Look, key: str, icon: upscayl.icons.Icon, label: str, on: bool, h: f32, radius: f32, move msg: Msg) {
+    let st = chip(mut v, l, on, radius, 13.0)
+    let color = if on { l.p.primary_fg } else { l.p.fg }
+    if label.is_empty() {
+        upscayl.icons.button(mut v, key, icon, 20.0, rgb(color, 1.0), .Fill, .Fixed { pt: h }, st, move msg)
+        return
+    }
+    let text = ink(mut v, l, 13.0, ui.FACE_MEDIUM, color)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st, align: ui.Align.Center }) { mut v =>
+        v.on_click(move msg)
+        upscayl.icons.view(mut v, "i", icon, 18.0, rgb(color, 1.0))
+        v.text_box("t", label, .Fill, .Hug, text)
+    }
+}
+
+fn nav(s: State, mut v: ui.View<Msg>, l: Look, key: str, icon: upscayl.icons.Icon, name: str, on: bool, move msg: Msg) {
+    let label = if s.settings.sidenavExpanded { s.t(name) } else { "" }
+    icon_row(mut v, l, key, icon, label, on, 46.0, 20.0, move msg)
 }
 
 /// A filled box with centred text (a text node paints no background itself).
@@ -127,12 +160,27 @@ fn sidebar(s: State, mut v: ui.View<Msg>, l: Look) {
             v.text("name", "Upscayl", title)
             v.text("ver", "Blood v0.1", version)
         }
-        v.scroll("steps", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-            step_image(s, mut v, l)
-            step_model(s, mut v, l)
+        let local = chip(mut v, l, !s.cloud_tab, 10.0, 12.0)
+        let cloud = chip(mut v, l, s.cloud_tab, 10.0, 12.0)
+        v.row("tabs", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.button_box("local", "Local", .Fill, .Fixed { pt: 30.0 }, local, .CloudTab(false))
+            v.button_box("cloud", "Cloud", .Fill, .Fixed { pt: 30.0 }, cloud, .CloudTab(true))
         }
-        step_output(s, mut v, l)
-        action(s, mut v, l)
+        if s.cloud_tab {
+            v.col("cloudsteps", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                step_image(s, mut v, l)
+            }
+            v.col("cloudbox", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                upscayl.cloud.draw(s.cloud, mut v, |m: upscayl.cloud.Msg| -> Msg { .Cloud(m) })
+            }
+        } else {
+            v.scroll("steps", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                step_image(s, mut v, l)
+                step_model(s, mut v, l)
+            }
+            step_output(s, mut v, l)
+            action(s, mut v, l)
+        }
     }
 }
 
@@ -336,7 +384,6 @@ pub fn compare(mut v: ui.View<Msg>, l: Look, before: ui.ImageId, after: ui.Image
     let clip = v.style(ui.Style { clip_children: true })
     let line = v.style(ui.Style { bg: .Some(rgb(0xd4d4d8u32, 0.8)) })
     let knob = v.style(ui.Style { bg: .Some(rgb(0x000000u32, 0.55)), border: .Some(rgb(0xffffffu32, 0.5)), border_w: 1.0, radius: 22.0 })
-    let arrows = centered(mut v, l, 17.0, ui.FACE_SEMIBOLD, 0xffffffu32)
     let tag = v.style(ui.Style { bg: .Some(rgb(0x18181bu32, 0.8)), radius: 10.0 })
     let tagged = centered(mut v, l, 12.0, ui.FACE_SEMIBOLD, 0xfafafau32)
     let x = w * split
@@ -354,7 +401,10 @@ pub fn compare(mut v: ui.View<Msg>, l: Look, before: ui.ImageId, after: ui.Image
         v.col("knobrow", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: ui.Justify.Center }) { mut v =>
             v.row("r", ui.Box { w: .Fixed { pt: w } }) { mut v =>
                 v.rect("pad", ui.Box.fixed(if x > 22.0 { x - 22.0 } else { 0.0 }, 1.0))
-                badge(mut v, "knob", "‹ ›", 44.0, 44.0, knob, arrows)
+                v.row("knob", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, style: knob, align: ui.Align.Center, justify: ui.Justify.Center }) { mut v =>
+                    upscayl.icons.view(mut v, "l", .ChevronLeft, 16.0, rgb(0xffffffu32, 1.0))
+                    upscayl.icons.view(mut v, "r", .ChevronRight, 16.0, rgb(0xffffffu32, 1.0))
+                }
             }
         }
         v.row("tags", ui.Box { w: .Fixed { pt: w }, justify: ui.Justify.SpaceBetween, pad: ui.Insets.all(10.0) }) { mut v =>
@@ -368,7 +418,8 @@ fn bar(s: State, mut v: ui.View<Msg>, l: Look) {
     let st = chip(mut v, l, false, 10.0, 12.0)
     if !s.running {
         v.row("toolbar", ui.Box { gap: 8.0, w: .Hug }) { mut v =>
-            v.button_box("reset", s.t("Reset Image"), .Fixed { pt: 140.0 }, .Fixed { pt: 30.0 }, st, .Reset)
+            upscayl.icons.button(mut v, "cut", .Eraser, 18.0, rgb(l.p.fg, 1.0), .Fixed { pt: 44.0 }, .Fixed { pt: 30.0 }, st, .SendToCutout)
+            upscayl.icons.button(mut v, "reset", .RotateCcw, 18.0, rgb(l.p.fg, 1.0), .Fixed { pt: 44.0 }, .Fixed { pt: 30.0 }, st, .Reset)
         }
     }
 }

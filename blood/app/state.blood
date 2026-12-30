@@ -2,7 +2,28 @@
 /// by the loop in main.blood.
 namespace upscayl
 
-@derive(Eq) pub enum Msg {
+pub const HOME: u64 = 0
+pub const CUTOUT: u64 = 1
+pub const HISTORY: u64 = 2
+
+pub enum Msg {
+    Show(u64),
+    Cutout { m: upscayl.cutout.Msg },
+    History(history_view.Msg),
+    Cloud(upscayl.cloud.Msg),
+    CloudTab(bool),
+    Palette,
+    PaletteQuery(str),
+    PaletteMove(i64),
+    PaletteRun(u64),
+    PaletteEnter,
+    Escape,
+    Settings,
+    PaletteSettings(u64),
+    PasteImage,
+    SendToCutout,
+    ConfirmDownload,
+    CancelDownload,
     PickImage,
     PickBatch,
     PickOutput,
@@ -70,6 +91,7 @@ pub enum Effect {
     Language,
     Copy,
     Open { target: str },
+    Paste,
 }
 
 pub struct Picture {
@@ -143,6 +165,17 @@ pub struct State {
     /// Bumped whenever the input changes, so late decodes are dropped.
     generation: u64 = 0,
     effects: std.VecDeque<Effect> = std.VecDeque.new(),
+    screen: u64 = 0,
+    cut: upscayl.cutout.State = upscayl.cutout.State {},
+    history: history_view.Screen = history_view.Screen {},
+    cloud: upscayl.cloud.State = upscayl.cloud.State {},
+    cloud_tab: bool = false,
+    palette_open: bool = false,
+    query: str = "",
+    pick: u64 = 0,
+    confirm_download: bool = false,
+    /// Set by the download dialog, for this session.
+    allow_download: bool = false,
 }
 
 pub const FORMATS: [str; 3] = ["png", "jpg", "webp"]
@@ -168,13 +201,11 @@ pub struct Choice {
     custom: bool,
 }
 
-/// Built-in ncnn models (Imagine needs sd.cpp, not ported) then the imported ones.
+/// Built-in models (Upscayl Imagine runs on sd.cpp) then the imported ones.
 pub fn models(custom: Vec<str>) -> Vec<Choice> {
     let v: Vec<Choice> = Vec.new()
     for m in core.models.built_in() {
-        if !core.models.is_sd_cpp(m.id) {
-            v.push(Choice { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), custom: false })
-        }
+        v.push(Choice { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), custom: false })
     }
     for id in custom {
         if !core.models.is_built_in(id) {
@@ -306,8 +337,70 @@ pub fn batch_done(mut s: State, out_folder: str, outputs: Vec<str>) {
     s.status = "All done!"
 }
 
-pub fn update(mut s: State, msg: Msg) {
-    match msg {
+pub fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .Show(n) => {
+            s.screen = n
+            s.palette_open = false
+            s.settings_open = false
+            s.models_open = false
+            if n == HISTORY { history_view.refresh(mut s.history) }
+        }
+        .Cutout { m } => upscayl.cutout.update(mut s.cut, move m),
+        .History(m) => history_view.update(mut s.history, m),
+        .Cloud(m) => upscayl.cloud.update(mut s.cloud, m),
+        .CloudTab(on) => {
+            if !s.running {
+                s.screen = HOME
+                s.cloud_tab = on
+                s.palette_open = false
+            }
+        }
+        .Palette => {
+            s.palette_open = !s.palette_open
+            s.query = ""
+            s.pick = 0
+        }
+        .PaletteQuery(q) => {
+            s.query = q
+            s.pick = 0
+        }
+        .PaletteMove(d) => {
+            let n = matching(s).len()
+            if n > 0 { s.pick = ((s.pick.to_i64() + d + n.to_i64()) % n.to_i64()).to_u64() }
+        }
+        .PaletteRun(i) => run_command(mut s, i),
+        .PaletteEnter => {
+            let at = s.pick
+            run_command(mut s, at)
+        }
+        .Escape => escape(mut s),
+        .Settings => {
+            s.palette_open = false
+            if !s.settings_open { update(mut s, .ToggleSettings) }
+        }
+        .PaletteSettings(i) => {
+            update(mut s, .Settings)
+            update(mut s, .Category(i))
+        }
+        .PasteImage => {
+            if !s.running && s.screen == HOME && !s.settings_open && !s.models_open { s.effects.push_back(.Paste) }
+        }
+        .SendToCutout => {
+            if !s.running && s.image is .Some(p) {
+                let path = p.path.clone()
+                upscayl.cutout.open(mut s.cut, path)
+                s.screen = CUTOUT
+            }
+        }
+        .ConfirmDownload => {
+            if s.confirm_download {
+                s.confirm_download = false
+                s.allow_download = true
+                action_pressed(mut s)
+            }
+        }
+        .CancelDownload => s.confirm_download = false
         .PickImage => {
             if !s.running { s.effects.push_back(.PickImage) }
         }
@@ -472,6 +565,33 @@ pub fn update(mut s: State, msg: Msg) {
     }
 }
 
+fn run_command(mut s: State, i: u64) {
+    let found = matching(s)
+    if i >= found.len() { return }
+    try {
+        let Command { msg, .. } = found.remove(i)?
+        s.palette_open = false
+        update(mut s, move msg)
+    } catch {
+        std.NotFound { .. } => {},
+    }
+}
+
+/// Closes the topmost thing.
+fn escape(mut s: State) {
+    if s.palette_open { s.palette_open = false }
+    else if s.confirm_download { s.confirm_download = false }
+    else if s.settings_open { update(mut s, .ToggleSettings) }
+    else if s.models_open {
+        if s.zoom { s.zoom = false } else { s.models_open = false }
+    }
+    else if s.screen == HISTORY {
+        if s.history.confirm { history_view.update(mut s.history, .CancelClear) }
+        else { history_view.update(mut s.history, .Close) }
+    }
+    else { s.toast = "" }
+}
+
 fn stepped(ratio: f32, max: u64) -> u64 {
     let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
     std.f32.round(r * max.to_f32()).to_u64()
@@ -540,6 +660,8 @@ fn action_pressed(mut s: State) {
         s.toast = "Please select an image to upscale"
     } else if s.output_dir.is_empty() {
         s.toast = "Please select an output folder first"
+    } else if core.models.is_sd_cpp(s.settings.selectedModelId) && (s.batch.is_some() || s.settings.doubleUpscayl) {
+        s.toast = "Upscayl Imagine works on one image at a time, without Double Upscayl"
     } else {
         s.running = true
         s.stopping = false
@@ -630,6 +752,7 @@ pub fn command(s: State, input: str) -> core.protocol.Command {
         tile_size: tile,
         tta: s.settings.ttaMode,
         copy_metadata: s.settings.copyMetadata,
+        keep_model_minutes: s.settings.keepModelMinutes,
     }
     if s.batch.is_some() { .BatchUpscale { request } }
     else if s.settings.doubleUpscayl { .DoubleUpscale { request } }

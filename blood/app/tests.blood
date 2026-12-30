@@ -84,7 +84,7 @@ test "dragging the slider through the real input routing moves the split" {
 }
 
 fn on(mut s: upscayl.State, move msg: upscayl.Msg, move cmds: ui.Cmds<upscayl.Msg>) -> ui.Cmds<upscayl.Msg> {
-    upscayl.update(mut s, msg)
+    upscayl.update(mut s, move msg)
     move cmds
 }
 
@@ -122,7 +122,7 @@ test "model picker: filter, search, confirm" {
     let s = state()
     s.custom = ["my-2x"]
     upscayl.update(mut s, .ToggleModels)
-    assert upscayl.visible_models(s).len() == 8
+    assert upscayl.visible_models(s).len() == 9
     upscayl.update(mut s, .Filter(2))
     assert upscayl.visible_models(s).len() == 1
     upscayl.update(mut s, .Filter(0))
@@ -177,4 +177,68 @@ test "every selectable language loads its strings" {
             if code != "en" { assert tr.t("Upload Image") != "Upload Image" }
         }
     }
+}
+
+test "palette: terms filter, run and escape" {
+    let s = state()
+    upscayl.update(mut s, .Palette)
+    upscayl.update(mut s, .PaletteQuery("toggle tta"))
+    assert upscayl.matching(s).len() == 1
+    upscayl.update(mut s, .PaletteEnter)
+    assert s.settings.ttaMode && !s.palette_open
+    upscayl.update(mut s, .Palette)
+    upscayl.update(mut s, .PaletteQuery("remove background"))
+    upscayl.update(mut s, .PaletteRun(0))
+    assert s.screen == upscayl.CUTOUT
+    upscayl.update(mut s, .Settings)
+    upscayl.update(mut s, .Escape)
+    assert !s.settings_open
+}
+
+test "Imagine is selectable, single images only, and asks before downloading" {
+    let s = state()
+    s.draft = "upscayl-imagine-4x"
+    upscayl.update(mut s, .ConfirmModel)
+    upscayl.open_image(mut s, "/pics/a.png")
+    s.settings.doubleUpscayl = true
+    upscayl.update(mut s, .Action)
+    assert !s.running && s.toast.starts_with("Upscayl Imagine")
+    s.settings.doubleUpscayl = false
+    s.confirm_download = true
+    upscayl.update(mut s, .CancelDownload)
+    assert !s.allow_download && !s.running
+    s.confirm_download = true
+    upscayl.update(mut s, .ConfirmDownload)
+    assert s.allow_download && s.running
+}
+
+test "Ctrl+K through the input router opens the palette and focuses its field" {
+    provide { ui.WindowHost } {
+    let s = state()
+    let w = ui.Scene.open<upscayl.Msg>(512, 960.0, 720.0)
+    let sh = ui.Window.open(960.0, 720.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    let text = ui.OutlineText { advance: 7.5 }
+    w.input_with(mut s, .Tick { now_ns: 500000000 }, upscayl.draw, focus_on)
+    let k = w.step_with(s, mut sh, text, upscayl.draw)
+    let _ = sh.present_offscreen(mut w, k, false)
+    w.input_with(mut s, .Key { key: .Char { ch: 107u32 }, mods: ui.Mods { ctrl: true } }, upscayl.draw, focus_on)
+    assert s.palette_open
+    let k2 = w.step_with(s, mut sh, text, upscayl.draw)
+    let _ = sh.present_offscreen(mut w, k2, false)
+    w.input_with(mut s, .Commit { text: "log" }, upscayl.draw, focus_on)
+    let k3 = w.step_with(s, mut sh, text, upscayl.draw)
+    let _ = sh.present_offscreen(mut w, k3, false)
+    w.input_with(mut s, .Key { key: .Down, mods: ui.Mods {} }, upscayl.draw, focus_on)
+    assert s.query == "log" && s.pick == 1
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, upscayl.draw, focus_on)
+    assert !s.palette_open
+    sh.close()
+    }
+}
+
+fn focus_on(mut s: upscayl.State, move msg: upscayl.Msg, move cmds: ui.Cmds<upscayl.Msg>) -> ui.Cmds<upscayl.Msg> {
+    let was = s.palette_open
+    upscayl.update(mut s, move msg)
+    if s.palette_open && !was { cmds.focus(upscayl.palette_field()) }
+    move cmds
 }

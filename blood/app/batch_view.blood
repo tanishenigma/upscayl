@@ -67,8 +67,8 @@ fn strip(s: State, mut v: ui.View<Msg>, l: Look, width: f32) {
         }
         if b.files.len() > PAGE {
             v.row("pages", ui.Box { gap: 6.0, w: .Hug }) { mut v =>
-                v.button_box("prev", "‹", .Fixed { pt: 44.0 }, .Fixed { pt: 26.0 }, step, .Page(if b.page > 0 { b.page - 1 } else { 0u64 }))
-                v.button_box("next", "›", .Fixed { pt: 44.0 }, .Fixed { pt: 26.0 }, step, .Page(b.page + 1))
+                upscayl.icons.button(mut v, "prev", .ChevronLeft, 16.0, rgb(l.p.fg, 1.0), .Fixed { pt: 44.0 }, .Fixed { pt: 26.0 }, step, .Page(if b.page > 0 { b.page - 1 } else { 0u64 }))
+                upscayl.icons.button(mut v, "next", .ChevronRight, 16.0, rgb(l.p.fg, 1.0), .Fixed { pt: 44.0 }, .Fixed { pt: 26.0 }, step, .Page(b.page + 1))
             }
         }
     }

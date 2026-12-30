@@ -29,7 +29,7 @@ pub fn pick_main(folder: bool) -> u8 needs { Portal, std.sys.Stdio } {
 }
 
 /// What a chooser was opened for.
-@derive(Copy, Eq) pub enum Ask { Image, Batch, Output, Models, History }
+@derive(Copy, Eq) pub enum Ask { Image, Batch, Output, Models, History, Original, CutImage, CutFolder }
 
 pub struct Picked {
     ask: Ask,
@@ -94,7 +94,7 @@ pub fn pick_worker(exe: str, requests: std.sync.Channel<Ask>, out: std.sync.Chan
     needs { std.sys.Process } {
     while true {
         let ask = try { requests.recv()? } catch { _ => break }
-        let folder = ask != .Image
+        let folder = !(ask is .Image || ask is .Original || ask is .CutImage)
         let picked = Picked { ask, path: "" }
         try {
             let cmd = std.sys.command(exe)
@@ -224,24 +224,102 @@ pub struct Job {
     command: core.protocol.Command,
     custom_models: Option<str>,
     quiet: bool,
+    allow_download: bool = false,
 }
 
-/// One job at a time. `finished` is sent after the job's last event.
-pub fn job_worker(ctx: core.jobs.Context, jobs: std.sync.Channel<Job>,
+pub enum JobMsg {
+    Run { job: Job },
+    /// The keep-loaded time ran out: stop the Imagine server.
+    Unload,
+}
+
+/// One job at a time. `finished` is sent after the job's last event. The Imagine
+/// server stays loaded between jobs until `Unload` or shutdown.
+pub fn job_worker(ctx: core.jobs.Context, jobs: std.sync.Channel<JobMsg>,
     events: std.sync.Channel<core.protocol.Event>, finished: std.sync.Channel<bool>, stop: std.sync.Channel<bool>)
     needs { std.sys.Fs, std.sys.Process } {
+    let keeper = core.sdcpp.Keeper {}
     while true {
-        let job = try { jobs.recv()? } catch { _ => break }
-        let Job { command, custom_models, quiet } = move job
-        let again = core.jobs.Context {
-            bin: ctx.bin.clone(),
-            models_dir: ctx.models_dir.clone(),
-            custom_models,
-            turn_off_notifications: quiet,
-            metadata: core.metadata.Tool { exiftool: ctx.metadata.exiftool.clone(), temp_root: ctx.metadata.temp_root.clone() },
+        let next = try { jobs.recv()? } catch { _ => break }
+        match move next {
+            .Unload => keeper.stop(),
+            .Run { job } => {
+                let Job { command, custom_models, quiet, allow_download } = move job
+                let again = core.jobs.Context {
+                    bin: ctx.bin.clone(),
+                    models_dir: ctx.models_dir.clone(),
+                    custom_models,
+                    turn_off_notifications: quiet,
+                    metadata: core.metadata.Tool { exiftool: ctx.metadata.exiftool.clone(), temp_root: ctx.metadata.temp_root.clone() },
+                    sdcpp: core.sdcpp.Config { allow_download },
+                }
+                core.jobs.run_kept(again, command, mut keeper, events, stop)
+                let _ = finished.try_send(true)
+            }
         }
-        core.jobs.run(again, command, events, stop)
-        let _ = finished.try_send(true)
+    }
+    core.sdcpp.Keeper.close(move keeper)
+}
+
+fn wall_ms() -> i64 needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("date")
+        std.sys.arg(mut cmd, "+%s%3N")
+        let out = std.sys.Process.run(cmd)?
+        (std.num.parse_u64(out.stdout.trim()) catch { _ => 0u64 }).to_i64()
+    } catch { _ => 0i64 }
+}
+
+/// Writes history rows on its own connection, off the UI thread.
+pub fn record_worker(db: str, runs: std.sync.Channel<history.NewRun>, done: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open(db, .{}) } {
+            while true {
+                let run = try { runs.recv()? } catch { _ => break }
+                try {
+                    let _ = history.record(run, wall_ms())?
+                    let _ = done.try_send(true)
+                } catch {
+                    _ => std.sys.Stdio.eprintln("history not recorded: ${run.output_path}"),
+                }
+            }
+        }
+    } catch {
+        _ => std.sys.Stdio.eprintln("history database unavailable: $db"),
+    }
+}
+
+/// Writes the clipboard's picture to the given path prefix (`wl-paste`, then
+/// `xclip`). Sends the file, or "" when there is no picture.
+pub fn paste_worker(requests: std.sync.Channel<str>, replies: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Process } {
+    while true {
+        let base = try { requests.recv()? } catch { _ => break }
+        let made = ""
+        for ext in ["png", "jpg", "webp"] {
+            let mime = if ext == "jpg" { "image/jpeg" } else { "image/$ext" }
+            let path = "$base.$ext"
+            try {
+                let cmd = std.sys.command("sh")
+                std.sys.arg(mut cmd, "-c")
+                std.sys.arg(mut cmd, "wl-paste --no-newline --type \"$1\" > \"$2\" 2>/dev/null || xclip -selection clipboard -t \"$1\" -o > \"$2\" 2>/dev/null")
+                std.sys.arg(mut cmd, "sh")
+                std.sys.arg(mut cmd, mime)
+                std.sys.arg(mut cmd, path)
+                let status = std.sys.Process.run(cmd)?
+                let _ = status
+                if std.sys.Fs.stat(path)?.len > 0 {
+                    made = path.clone()
+                } else {
+                    std.sys.Fs.remove(path)?
+                }
+            } catch {
+                _ => {},
+            }
+            if !made.is_empty() { break }
+        }
+        let _ = replies.try_send(made.clone())
     }
 }
 
